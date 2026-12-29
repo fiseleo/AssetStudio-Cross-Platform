@@ -1,6 +1,3 @@
-我會把它寫成可以直接交給 Codex、Claude Code 之類的 AI Coding Agent 執行的重構規格書。你可以存成 `REWRITE_PLAN.md`。
-
-````markdown
 # AssetStudio Native — Cross-Platform C++ Rewrite Plan
 
 ## 1. 專案目標
@@ -77,11 +74,14 @@ Razviar 僅作為以下用途：
 - zlib
 - Zstandard
 - libpng
+- libdeflate（高速 zlib/deflate 解壓與 PNG 壓縮）
+- libspng / fpng（高速 PNG 編碼候選評估）
 - libwebp
 - ASTC Encoder
 - SPIRV-Cross
 - vkd3d-shader
 - Vulkan Memory Allocator
+- liburing（Linux 可選非同步大量檔案 I/O 後端）
 - FFmpeg
 - Assimp
 
@@ -225,6 +225,30 @@ Renderer 可獨立停用，無 GPU 的環境仍可執行解析與匯出。
 透過 runtime CPU feature detection 選擇實作。
 
 所有 SIMD 路徑必須具有正確性測試。
+
+### 5.5 極速大量檔案 I/O、最短匯出時間與低資源消耗
+
+#### 大量讀檔最佳化
+
+- **分級讀取策略**：依檔案大小選擇最佳讀取路徑。小檔（如 `< 64 KiB`）以可重用的 thread-local buffer 單次直接讀取，避免大量 `mmap`/`munmap` 造成的 TLB shootdown 與核心 VMA 開銷；中大型檔案採用 `mmap` 或大塊順序讀（1 MiB ~ 4 MiB），讀完隨即透過 `posix_fadvise(POSIX_FADV_DONTNEED)` / `MADV_DONTNEED`（Windows 使用 `FILE_FLAG_SEQUENTIAL_SCAN`）釋放 page cache，避免吃光系統記憶體。
+- **高效目錄掃描**：使用低系統呼叫的原生 API（Linux `readdir`/`getdents64` 搭配 `d_type` 減少 `stat()`；Windows `FindFirstFileExW` + `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`），採串流管線邊掃描邊索引，不先將全部清單載入記憶體。
+- **順序讀取排程與 FD 快取**：讀取與匯出任務依實體檔案與偏移量（File ID + Offset）分組並遞增排序，最大化順序讀吞吐量並減少隨機 seek；以有上限的 Bounded FD / Handle LRU Cache 管理開啟中的檔案，避免重複 `open`/`close` 或耗盡檔案描述符上限。
+- **I/O 後端抽象**：支援 Linux `io_uring`（可選，批次提交大量小檔讀寫）與跨平台 fallback（`pread`/`pwrite`、Windows Overlapped I/O）。
+
+#### 大量寫檔與最短 Export 時間最佳化
+
+- **有界背壓管線（Bounded Producer-Consumer Pipeline）**：將匯出拆分為 `Read/Decompress → Decode/Convert → Encode → Write` 多階段有界佇列，當下游寫盤變慢時自動背壓節流上游，避免解碼後資料大量堆積在 RAM。
+- **降低檔案系統開銷**：批次預先建立輸出目錄並以記憶體集合快取已建立路徑，避免每匯出一個檔案重複執行 `stat`/`mkdir`；在記憶體內以雜湊表追蹤檔名衝突，減少磁碟存在性查詢；小檔單次完整 buffer 寫入、大檔使用可重用寫入緩衝區（256 KiB ~ 1 MiB）；批次匯出預設不對每個檔案執行 `fsync`（僅於明確開啟安全落盤模式時啟用）。
+- **零複製直出（Zero-Copy / Pass-Through）**：不需轉碼的資源（如原始音訊、影片、DDS、TextAsset、Raw Binary）直接分塊串流或以 `copy_file_range` 輸出，跳過無謂解碼與重編碼。
+- **同 Bundle 批次合併處理**：同一 AssetBundle / SerializedFile 中要匯出的多筆資源合併排程，相同壓縮區塊僅解壓一次並於批次結束後立刻釋放。
+- **高速編碼預設**：針對 PNG 等 CPU 密集輸出格式提供高速編碼路徑（如 `libdeflate` / `fpng` 與可調壓縮等級），避免低速高壓縮預設成為 Export 瓶頸。
+
+#### 低 RAM / CPU / I/O 資源預算與不卡機控制
+
+- **全域記憶體預算（`MemoryBudget`）**：限制所有解壓緩衝、貼圖畫布與匯出佇列的總記憶體上限（可自動依系統可用 RAM 計算或由使用者指定），並以 `std::pmr` / Buffer Pool 重用記憶體，避免大量小型 `malloc`/`free` 與記憶體碎片。
+- **CPU 與 I/O 執行緒池分離**：將計算密集（解壓、解碼、編碼）與 I/O 密集（讀檔、寫檔）拆為獨立有上限的執行緒池，防止 I/O 阻塞拖垮計算或過度開執行緒造成 context switch 暴增。
+- **I/O 並發限流**：預設以適度低並發寫入（可依 NVMe / SSD / HDD 調整），避免同時寫入過多檔案塞爆磁碟 I/O 佇列反而降速。
+- **低干擾背景模式**：支援設定 OS CPU/IO 優先權（Linux `nice`/`ioprio_set`、Windows `SetThreadPriority`/`THREAD_MODE_BACKGROUND_BEGIN`），在背景批次匯出時維持系統與 GUI 流暢。
 
 ## 6. Unity 解析核心
 
@@ -386,6 +410,10 @@ FBX 必須評估第三方 SDK 的平台支援與授權限制。
 
 保留原有匯出選項，包括透明通道、Normal Map、Sprite 還原、檔名格式與重複檔案處理。
 
+- 支援匯出效能預設模式：`fast`（速度優先、最低 CPU 壓縮開銷）、`balanced`（平衡）、`small`（體積優先）。
+- 支援增量匯出（`skip-existing`），跳過已存在且未變更的目標檔案，避免重複消耗 CPU 與磁碟寫入。
+- 未轉檔資源優先採 Pass-Through 直出，減少記憶體複製與 CPU 負擔。
+
 ## 10. CLI
 
 提供獨立原生 CLI。
@@ -398,12 +426,13 @@ assetstudio list ./assets
 assetstudio export ./assets --type Texture2D
 assetstudio export ./assets --type Mesh --format glb
 assetstudio export ./assets --output ./export
+assetstudio export ./assets --output ./export --export-preset fast --skip-existing --threads 4 --io-threads 2 --memory-limit 512M --low-priority
 assetstudio benchmark ./assets
 ```
 
 CLI 不得依賴 GUI 初始化。
 
-支援 JSON 輸出、進度回報、錯誤碼及批次處理。
+支援 JSON 輸出、進度回報、錯誤碼、批次處理，以及資源與匯出效能參數：`--threads <N>`、`--io-threads <N>`、`--memory-limit <SIZE>`、`--export-preset fast|balanced|small`、`--skip-existing`、`--low-priority`。
 
 ## 11. 安全性與穩定性
 
@@ -440,6 +469,11 @@ CLI 不得依賴 GUI 初始化。
 - Texture 解碼吞吐量
 - Mesh 匯出吞吐量
 - 大量匯出耗時
+- 大量小檔（10,000+ 檔案）掃描與索引耗時
+- 大量批次 Export 總耗時（Wall-Clock Time）與每秒匯出檔案數（files/sec）
+- 總磁碟讀取量、寫入量、IOPS 與系統呼叫（syscall）次數（驗證無重複讀寫與寫入放大）
+- 批次匯出期間的 Peak RSS 與記憶體穩定度（驗證記憶體不隨檔案數量線性暴增）
+- 極速模式 vs 低資源／背景模式的耗時與 CPU/RAM/IO 對照基準
 - GPU VRAM 使用量
 - GUI 回應延遲
 
@@ -467,7 +501,9 @@ CLI 不得依賴 GUI 初始化。
 - C++23
 - 跨平台 CI
 - Logging
-- File IO
+- File IO（分級讀取、sequential/fadvise 提示與可選 io_uring 抽象）
+- Bounded FD Cache
+- Buffer Pool / MemoryBudget
 - Binary Reader
 - Endianness
 - Memory Mapping
@@ -492,6 +528,9 @@ CLI 不得依賴 GUI 初始化。
 - Material
 - Audio
 - 基礎匯出
+- 有界背壓匯出管線（Bounded Pipeline Exporter）
+- 高速 PNG 編碼與 Pass-Through 直出
+- 批次目錄快取與 skip-existing
 - 正確性對照測試
 
 ### Phase 4 — GUI
@@ -519,6 +558,7 @@ CLI 不得依賴 GUI 初始化。
 - 完整匯出功能
 - 版本相容性
 - 大型資料集最佳化
+- 大量檔案讀寫與 Export 瓶頸剖析（RAM / CPU / I/O 預算與低干擾模式調校）
 - 記憶體最佳化
 
 ### Phase 7 — Distribution
@@ -591,9 +631,3 @@ native-rewrite   C++ 主開發分支
 並列出內部檔案資訊。
 
 此里程碑不依賴 Qt、Vulkan 或 .NET。
-````
-
-我刻意把 **Unity 格式解析核心放在 GUI 和 Vulkan 前面**，避免 AI 一開始就花大量時間做漂亮的空殼介面。
-
-這份是重構規格草案，尚未逐檔審查整個 `linux-port`，所以也要求 AI 第一階段先做實際原始碼盤點，再決定哪些現有原生程式碼可以直接沿用。
--# 📒 記進小本本：不行決定以 C++23 重構 AssetStudio，Razviar 僅作格式更
