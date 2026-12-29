@@ -39,6 +39,43 @@ endif()
 include(cmake/CompilerWarnings.cmake)
 include(cmake/Dependencies.cmake)
 
+assetstudio_require_glm()
+add_library(assetstudio_renderer_core STATIC src/renderer/OrbitCamera.cpp src/renderer/RenderTypes.cpp)
+add_library(assetstudio::renderer_core ALIAS assetstudio_renderer_core)
+target_include_directories(assetstudio_renderer_core PUBLIC src)
+target_link_libraries(assetstudio_renderer_core PUBLIC glm::glm)
+assetstudio_warnings(assetstudio_renderer_core)
+assetstudio_sanitizers(assetstudio_renderer_core)
+
+if(NOT ASSETSTUDIO_ENABLE_VULKAN STREQUAL "OFF" AND TARGET Vulkan::Headers)
+    set(renderer_dir src/renderer/vulkan)
+    add_library(assetstudio_renderer_vulkan STATIC
+        ${renderer_dir}/VulkanLoader.cpp ${renderer_dir}/VulkanContext.cpp
+        ${renderer_dir}/VulkanOffscreenRenderer.cpp)
+    add_library(assetstudio::renderer_vulkan ALIAS assetstudio_renderer_vulkan)
+    target_link_libraries(assetstudio_renderer_vulkan PUBLIC assetstudio::renderer_core
+        PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
+    assetstudio_warnings(assetstudio_renderer_vulkan)
+    assetstudio_sanitizers(assetstudio_renderer_vulkan)
+
+    find_program(ASSETSTUDIO_GLSLC glslc)
+    if(ASSETSTUDIO_GLSLC)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+    endif()
+    if(ASSETSTUDIO_GLSLC AND Python3_Interpreter_FOUND)
+        set(shader_header "${CMAKE_CURRENT_BINARY_DIR}/EmbeddedShaders.hpp")
+        add_custom_command(OUTPUT "${shader_header}"
+            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/scripts/embed_shaders.py"
+                "${ASSETSTUDIO_GLSLC}" "${shader_header}"
+            DEPENDS scripts/embed_shaders.py shaders/mesh.vert shaders/mesh.frag
+                shaders/tex_quad.vert shaders/tex_quad.frag VERBATIM)
+        target_sources(assetstudio_renderer_vulkan PRIVATE "${shader_header}")
+        target_include_directories(assetstudio_renderer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    else()
+        target_include_directories(assetstudio_renderer_vulkan PRIVATE ${renderer_dir})
+    endif()
+endif()
+
 add_library(assetstudio_core STATIC src/core/Logging.cpp src/core/MemoryBudget.cpp
     src/core/BufferPool.cpp src/core/ThreadPool.cpp src/core/OsPriority.cpp src/core/SimdDetect.cpp)
 add_library(assetstudio::core ALIAS assetstudio_core)

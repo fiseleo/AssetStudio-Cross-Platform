@@ -10,9 +10,9 @@
 | Phase 1 | Foundation (CMake, C++23, Core, Tiered IO, ThreadPool, `verify.sh`) | Done | `f547fd3` + tests | 33 src/build files + 69/69 GTest unit tests passing under ASan/UBSan, 0 warnings |
 | Phase 2 | Unity Core (Compression, UnityFS, SerializedFile, TypeTree, AssetDB, CLI) | Done | `007df5c` + tests | Real testdata verified (5 local v8 bundles = 39,691 objs, `AssetBundles` = 887, `PlayerWithTypeTreesV26` = 503, `LegacyFormats` = 438); 47/47 GTest passing under ASan/UBSan, 0 warnings |
 | Phase 3 | Asset Processing & Bounded Pipeline Exporter | Done | `e094ca6` + tests | 44 files, 41,079 real assets exported (2 isolated missing `.resS`); 291 files/s @ 64 MiB budget; `--skip-existing` 887/887 0B I/O; 38/38 GTest passing under ASan/UBSan, 0 warnings |
-| Phase 4 | GUI (`gui/core`, Qt 6 Widgets, i18n, offscreen tests) | In progress | — | `codex` implementing `src/gui/core` & `src/gui/qt` |
-| Phase 5 | Vulkan Headless Offscreen Renderer & lavapipe tests | Pending | — | — |
-| Phase 6 | Feature Parity, Optimization & Benchmarks | Pending | — | — |
+| Phase 4 | GUI (`gui/core`, Qt 6 Widgets, i18n, offscreen tests) | Code Done / Testing | `58e3a59` | `assetstudio_gui_core` (zero Qt) + real `assetstudio-gui` built with Qt 6.10.2 (0 warnings, 200k-row virtual table, Qt-free AUTO fallback verified); `dsh` writing GTest/QTest suites |
+| Phase 5 | Vulkan Headless Offscreen Renderer & lavapipe tests | Code Done / Testing | (this commit) | Dynamic `dlopen` Vulkan + SPIR-V 1.0 shaders + `validation=1` & sync validation 0 errors on lavapipe (LLVM 22.1.2); Checkerboard/Lit/Normals/UV/Wireframe/MSAA 4x/Animation (`x=63.5→89.25`) verified, 0 warnings |
+| Phase 6 | Feature Parity, Optimization & Benchmarks | In progress | — | `codex` implementing Cubemap/2DArray/3D, Addressables `catalog.json`, batch block-reuse, benchmark harness |
 | Phase 7 | Packaging, 3-OS CI, Licenses & Final Docs | Pending | — | — |
 
 ## Verified Environment Probe
@@ -22,7 +22,7 @@
 - **Shared Caches**:
   - `CCACHE_DIR=$HOME/assetstudio-dev/shared-cache/ccache`
   - `FETCHCONTENT_BASE_DIR=$HOME/assetstudio-dev/shared-cache/fetchcontent`
-- **Installed system dev packages**: `zlib1g-dev` (1.3.1), `liblzma-dev` (5.8.3)
+- **Installed system dev packages**: `zlib1g-dev` (1.3.1), `liblzma-dev` (5.8.3), **Qt 6.10.2** (`/usr/lib/x86_64-linux-gnu/cmake/Qt6*`)
 - **Installed runtime shared libraries (no `-dev` headers)**:
   - `libvulkan.so.1` (1.4.341) + Mesa lavapipe (`lvp_icd.json`, API 1.4.335) + NVIDIA ICD (`nvidia_icd.json`)
   - `liblz4.so.1` (1.10.0), `libzstd.so.1` (1.5.7), `libdeflate.so.0` (1.23)

@@ -13,7 +13,9 @@ cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
     -DASSETSTUDIO_ENABLE_SANITIZERS=ON -DASSETSTUDIO_BUILD_TESTS=ON
 cmake --build build-asan
 stage=CTest
-ctest --test-dir build-asan --output-on-failure --no-tests=ignore
+export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}"
+export QT_QPA_PLATFORM=offscreen
+ctest --parallel "$(nproc)" --test-dir build-asan --output-on-failure --no-tests=ignore
 if [[ ${1:-} == --release ]]; then
     stage=Release
     cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DASSETSTUDIO_ENABLE_SANITIZERS=OFF
