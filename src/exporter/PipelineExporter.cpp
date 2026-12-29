@@ -307,7 +307,22 @@ struct Stats {
     }
 };
 } // namespace
-Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOptions &o) {
+Result<DecodedImage> PipelineExporter::preview(AssetDatabase &db, const AssetRecord &a) {
+    return checked([&] {
+        Job job{&a, {}, {}, take(db.object(a.asset_id)), {}, a.asset_id, a.serialized_size, 0, {}, {}};
+        if (a.class_id == 213)
+            sprite(db, job);
+        auto t = std::get_if<Texture2D>(&job.object->value);
+        require(t, "No image preview", ErrorCode::NotSupported);
+        auto image = take(TextureDecoder::decode(*t, db, job.id));
+        if (job.crop)
+            return take(SpriteExtractor::crop(image, *job.crop));
+        return image;
+    });
+}
+
+Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOptions &o,
+                                           const ExportControl &control) {
     return checked([&] {
         auto start = Clock::now();
         require(!o.output_dir.empty() && o.threads <= 256 && o.io_threads && o.io_threads <= 256 &&
@@ -318,7 +333,9 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         query.container = o.container_filter;
         query.name_regex = o.name_filter;
         query.path_id = o.path_id_filter;
-        auto tasks = take(db.query(query));
+        auto tasks = take(db.query(query, control.cancel));
+        if (control.selection)
+            std::erase_if(tasks, [&](auto a) { return !control.selection->contains(a->asset_id); });
         std::ranges::sort(tasks, {}, [](auto *a) {
             return std::tie(a->source_file, a->internal_file, a->file_offset, a->asset_id);
         });
@@ -354,7 +371,12 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         };
         ThreadPool cpu(workers, workers * 2);
         std::shared_ptr<const SerializedFile> pin;
+        size_t scheduled = 0;
         for (auto *a : tasks) {
+            if (control.cancel && control.cancel->is_cancelled())
+                break;
+            if (control.progress)
+                control.progress({scheduled++, tasks.size(), a->name});
             auto result = checked([&] {
                 auto fmt = format(*a, o);
                 auto dir = o.output_dir / PathSanitizer::component(a->class_name);
@@ -412,6 +434,9 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         }
         cpu.drain();
         io_pool.drain();
+        require(!control.cancel || !control.cancel->is_cancelled(), "Cancelled", ErrorCode::Cancelled);
+        if (control.progress)
+            control.progress({tasks.size(), tasks.size(), {}});
         stats.report.peak_budget_bytes = budget.peak_bytes();
         stats.report.elapsed_ms =
             std::chrono::duration<double, std::milli>(Clock::now() - start).count();

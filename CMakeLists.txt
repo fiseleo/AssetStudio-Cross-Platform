@@ -103,6 +103,44 @@ target_link_libraries(assetstudio PRIVATE assetstudio::exporter)
 target_compile_definitions(assetstudio PRIVATE ASSETSTUDIO_VERSION="${PROJECT_VERSION}")
 install(TARGETS assetstudio RUNTIME DESTINATION bin)
 
+add_library(assetstudio_gui_core STATIC
+    src/gui/core/Localization.cpp src/gui/core/AssetListController.cpp
+    src/gui/core/SceneHierarchyBuilder.cpp src/gui/core/InspectorModel.cpp
+    src/gui/core/GuiTaskManager.cpp src/gui/core/AppSettings.cpp)
+add_library(assetstudio::gui_core ALIAS assetstudio_gui_core)
+target_link_libraries(assetstudio_gui_core PUBLIC assetstudio::exporter)
+assetstudio_warnings(assetstudio_gui_core)
+assetstudio_sanitizers(assetstudio_gui_core)
+
+set(ASSETSTUDIO_HAS_GUI OFF CACHE INTERNAL "Qt Widgets frontend available")
+if(NOT ASSETSTUDIO_ENABLE_GUI STREQUAL "OFF")
+    find_package(Qt6 COMPONENTS Core Widgets Gui Test QUIET)
+    if(Qt6_FOUND)
+        set(ASSETSTUDIO_HAS_GUI ON CACHE INTERNAL "Qt Widgets frontend available")
+        add_executable(assetstudio-gui
+            src/gui/qt/main.cpp src/gui/qt/MainWindow.cpp src/gui/qt/ThemeManager.cpp
+            src/gui/qt/AssetTableModel.cpp src/gui/qt/SceneTreeModel.cpp
+            src/gui/qt/PreviewWidget.cpp src/gui/qt/InspectorWidget.cpp
+            src/gui/qt/TypeTreeWidget.cpp src/gui/qt/DumpViewerWidget.cpp
+            src/gui/qt/ExportDialog.cpp src/gui/qt/TaskManagerWidget.cpp
+            src/gui/qt/LogViewerWidget.cpp src/gui/qt/SettingsDialog.cpp)
+        set_target_properties(assetstudio-gui PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
+        target_compile_definitions(assetstudio-gui PRIVATE ASSETSTUDIO_HAS_GUI=1
+            ASSETSTUDIO_CATALOG_DIR="${PROJECT_SOURCE_DIR}/resources/i18n")
+        target_link_libraries(assetstudio-gui PRIVATE assetstudio::gui_core Qt6::Widgets Qt6::Gui Qt6::Core)
+        assetstudio_warnings(assetstudio-gui)
+        assetstudio_sanitizers(assetstudio-gui)
+        install(TARGETS assetstudio-gui RUNTIME DESTINATION bin)
+        message(STATUS "Building assetstudio-gui with Qt ${Qt6_VERSION}")
+    elseif(ASSETSTUDIO_ENABLE_GUI STREQUAL "ON")
+        message(FATAL_ERROR "GUI requires Qt6 Core, Widgets, Gui and Test")
+    else()
+        message(STATUS "Qt6 Core, Widgets, Gui or Test unavailable; skipping assetstudio-gui")
+    endif()
+endif()
+install(DIRECTORY resources/i18n/ DESTINATION share/assetstudio/i18n)
+install(FILES LICENSE DESTINATION share/doc/assetstudio)
+
 foreach(target assetstudio_core assetstudio_io assetstudio_compression assetstudio_unity assetstudio)
     assetstudio_warnings(${target})
     assetstudio_sanitizers(${target})
