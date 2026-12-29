@@ -1,0 +1,373 @@
+#include "CoreObjects.hpp"
+#include "unity/Parse.hpp"
+#include <sstream>
+namespace assetstudio::unity {
+using namespace detail;
+namespace {
+struct Layout : Cursor {
+    const SerializedFile &file;
+    const UnityVersion &v;
+    Layout(Bytes data, const SerializedFile &f) : Cursor(data, f.header.endian), file(f), v(f.version) {}
+    template <class T = void> PPtr<T> pointer() {
+        return {i32(), file.header.version >= 14 ? get<int64_t>() : i32()};
+    }
+    void editor() {
+        if (file.target_platform == -2) {
+            skip(4);
+            pointer();
+            pointer();
+        }
+    }
+    StreamingInfo stream() { return {v.at_least(2020) ? get<uint64_t>() : u32(), u32(), aligned()}; }
+    void array(size_t stride) { skip(count(stride) * stride); }
+    void strings(std::vector<std::string> *values = nullptr) {
+        for (auto n = count(4, 65536); n; --n) {
+            auto value = aligned();
+            if (values)
+                values->push_back(std::move(value));
+        }
+    }
+    MonoBehaviour mono() {
+        MonoBehaviour m;
+        m.game_object = pointer();
+        m.enabled = boolean();
+        align();
+        m.script = pointer();
+        m.name = aligned();
+        m.script_data = bytes(r.remaining());
+        return m;
+    }
+    AssetBundle bundle() {
+        AssetBundle b;
+        b.name = aligned();
+        for (auto n = count(8); n; --n)
+            b.preload.push_back(pointer());
+        for (auto n = count(20, 262144); n; --n) {
+            auto path = aligned(4096);
+            AssetInfo info{i32(), i32(), pointer()};
+            require(info.preload_size >= 0 && (!info.preload_size || info.preload_index >= 0),
+                    "Invalid preload range");
+            if (info.preload_size)
+                range(static_cast<size_t>(info.preload_index), static_cast<size_t>(info.preload_size),
+                      b.preload.size());
+            b.container.emplace(std::move(path), info);
+        }
+        return b;
+    }
+    Texture2D texture() {
+        Texture2D t;
+        t.name = aligned();
+        if (v.at_least(2017, 3)) {
+            if (!v.at_least(2023, 2))
+                skip(5);
+            if (v.at_least(2020, 2))
+                skip(1);
+            align();
+        }
+        t.width = i32();
+        t.height = i32();
+        skip(4);
+        if (v.at_least(2020))
+            skip(4);
+        t.format = i32();
+        t.mip_count = v.at_least(5, 2) ? i32() : int(boolean());
+        if (v.at_least(2, 6))
+            skip(1);
+        if (v.at_least(2020))
+            skip(1);
+        if (v.at_least(2019, 3))
+            skip(1);
+        if (v.at_least(2022, 2)) {
+            align();
+            aligned();
+        }
+        if (v.at_least(3) && !v.at_least(5, 5))
+            skip(1);
+        if (v.at_least(2018, 2))
+            skip(1);
+        align();
+        if (v.at_least(2018, 2))
+            skip(4);
+        skip(8);
+        skip(v.at_least(2017) ? 24 : 16);
+        if (v.at_least(3))
+            skip(4);
+        if (v.at_least(3, 5))
+            skip(4);
+        if (v.at_least(2020, 2)) {
+            skip(u32());
+            align();
+        }
+        t.image_data = bytes(u32());
+        align();
+        if (v.at_least(5, 3) && (t.image_data.empty() || r.remaining()))
+            t.stream = stream();
+        return t;
+    }
+    Sprite sprite() {
+        Sprite s;
+        s.name = aligned();
+        for (auto &f : s.rect)
+            f = get<float>();
+        for (auto &f : s.offset)
+            f = get<float>();
+        if (v.at_least(4, 5))
+            for (auto &f : s.border)
+                f = get<float>();
+        s.pixels_to_units = get<float>();
+        if (v.at_least(5, 4, 1, 'p', 3))
+            for (auto &f : s.pivot)
+                f = get<float>();
+        skip(4);
+        if (v.at_least(5, 3) && !v.at_least(6000, 5, 0, 'a', 3))
+            skip(1);
+        align();
+        if (v.at_least(2017)) {
+            skip(24);
+            strings();
+            s.atlas = pointer();
+        }
+        s.texture = pointer<Texture2D>();
+        return s;
+    }
+    Mesh mesh() {
+        Mesh m;
+        m.name = aligned();
+        require(v.at_least(5), "Legacy mesh requires a TypeTree", ErrorCode::NotSupported);
+        size_t stride = v.at_least(2017, 3) ? 48 : 44;
+        m.sub_mesh_count = count(stride);
+        skip(stride * m.sub_mesh_count);
+        array(40);
+        array(12);
+        for (auto n = count(16); n; --n) {
+            aligned();
+            skip(12);
+        }
+        array(4);
+        array(64);
+        array(4);
+        skip(4);
+        if (v.at_least(2019)) {
+            array(24);
+            array(4);
+        }
+        auto compression = byte();
+        skip(3);
+        align();
+        if (v.at_least(2017, 3, 1, 'p', 1) || (v.at_least(2017, 3) && !compression))
+            m.index_format = u32();
+        m.index_buffer = bytes(u32());
+        align();
+        if (!v.at_least(2018, 2))
+            array(32);
+        if (!v.at_least(2018))
+            skip(4);
+        m.vertex_count = u32();
+        array(4);
+        m.vertex_buffer = bytes(u32());
+        return m;
+    }
+    Material material() {
+        Material m;
+        m.name = aligned();
+        m.shader = pointer<Shader>();
+        if (v.at_least(2021, 3)) {
+            strings(&m.keywords);
+            strings();
+        } else if (v.at_least(5)) {
+            std::istringstream words(aligned());
+            for (std::string word; words >> word;)
+                m.keywords.push_back(word);
+        } else if (v.at_least(4, 1))
+            strings(&m.keywords);
+        if (v.at_least(5))
+            m.lightmap_flags = u32();
+        return m;
+    }
+    Shader shader() {
+        Shader s;
+        s.name = aligned();
+        if (!v.at_least(5, 5)) {
+            s.script = bytes(u32());
+            return s;
+        }
+        for (auto n = count(40, 65536); n; --n) {
+            s.properties.push_back(aligned());
+            aligned();
+            strings();
+            skip(24);
+            aligned();
+            skip(4);
+        }
+        s.sub_shader_count = count(4);
+        return s;
+    }
+    AudioClip audio() {
+        AudioClip a;
+        a.name = aligned();
+        if (v.at_least(5)) {
+            skip(4);
+            a.channels = i32();
+            a.frequency = i32();
+            a.bits_per_sample = i32();
+            a.length = get<float>();
+            skip(12);
+            a.stream.path = aligned();
+            a.stream.offset = get<uint64_t>();
+            a.stream.size = get<uint64_t>();
+            a.format = i32();
+        } else {
+            skip(4);
+            a.format = i32();
+            skip(4);
+            if (v.at_least(3, 2))
+                skip(4);
+            a.stream.size = u32();
+            if (v.at_least(3, 2) && r.remaining() != ((a.stream.size + 3) & ~uint64_t(3))) {
+                a.stream.offset = u32();
+                a.stream.path = ".resS";
+            }
+        }
+        if (a.stream.path.empty())
+            a.audio_data = bytes(a.stream.size);
+        return a;
+    }
+};
+bool named(int32_t id) {
+    switch (static_cast<ClassIDType>(id)) {
+    case ClassIDType::Material:
+    case ClassIDType::Texture2D:
+    case ClassIDType::Mesh:
+    case ClassIDType::Shader:
+    case ClassIDType::TextAsset:
+    case ClassIDType::ComputeShader:
+    case ClassIDType::AnimationClip:
+    case ClassIDType::AudioClip:
+    case ClassIDType::Cubemap:
+    case ClassIDType::Avatar:
+    case ClassIDType::AnimatorController:
+    case ClassIDType::RuntimeAnimatorController:
+    case ClassIDType::MonoScript:
+    case ClassIDType::Texture3D:
+    case ClassIDType::Font:
+    case ClassIDType::AssetBundle:
+    case ClassIDType::NamedObject:
+    case ClassIDType::MovieTexture:
+    case ClassIDType::TerrainData:
+    case ClassIDType::SparseTexture:
+    case ClassIDType::Texture2DArray:
+    case ClassIDType::CubemapArray:
+    case ClassIDType::Sprite:
+    case ClassIDType::AnimatorOverrideController:
+    case ClassIDType::VideoClip:
+    case ClassIDType::SpriteAtlas:
+        return true;
+    default:
+        return false;
+    }
+}
+Mesh tree_mesh(Layout &in, const TypeTree &tree) {
+    Mesh m;
+    for (auto field : take(TypeTreeSerializer::fields(tree, in.r))) {
+        Layout r(field.data, in.file);
+        if (field.name == "m_Name" && field.level == 1)
+            m.name = r.aligned();
+        else if (field.name == "m_SubMeshes")
+            m.sub_mesh_count = r.u32();
+        else if (field.name == "m_IndexFormat")
+            m.index_format = r.u32();
+        else if (field.name == "m_IndexBuffer")
+            m.index_buffer = r.bytes(r.u32());
+        else if (field.name == "m_VertexCount" && field.level == 2)
+            m.vertex_count = r.u32();
+        else if (field.name == "m_DataSize" && field.level == 2)
+            m.vertex_buffer = r.bytes(r.u32());
+        else if (field.name == "m_StreamData")
+            m.stream = r.stream();
+    }
+    return m;
+}
+} // namespace
+Result<std::string> object_name(const SerializedFile &file, const ObjectInfo &obj) {
+    auto prefix = [&](uint32_t length) {
+        return checked([&]() -> std::string {
+            auto tree = file.tree(obj);
+            bool has_name = tree && tree->nodes.size() > 1 && tree->nodes[1].name == "m_Name";
+            if (!named(obj.class_id) && obj.class_id != 1 && obj.class_id != 114 && !has_name)
+                return {};
+            auto data =
+                take(file.source.read_range(obj.byte_start, std::min<uint32_t>(obj.byte_size, length)));
+            Layout in(data, file);
+            in.editor();
+            if (obj.class_id == 114)
+                return in.mono().name;
+            if (obj.class_id == 1) {
+                in.array((file.header.version >= 14 ? 12u : 8u) +
+                         (file.version.at_least(5, 5) ? 0u : 4u));
+                in.skip(4);
+            }
+            return in.aligned();
+        });
+    };
+    auto name = prefix(256);
+    if (!name && obj.byte_size > 256 && name.error().code == ErrorCode::EndOfFile)
+        return prefix(65536);
+    return name;
+}
+Result<CoreObject> parse_object(ObjectReader reader) {
+    return checked([&] {
+        auto &f = reader.file();
+        auto tree = f.tree(reader.info());
+        Layout in(reader.raw(), f);
+        auto id = static_cast<ClassIDType>(reader.info().class_id);
+        ObjectValue value = UnknownObject{reader.raw()};
+        if (id == ClassIDType::Mesh && tree && !tree->nodes.empty())
+            value = tree_mesh(in, *tree);
+        else if (named(reader.info().class_id) || id == ClassIDType::MonoBehaviour) {
+            in.editor();
+            switch (id) {
+            case ClassIDType::AssetBundle:
+                value = in.bundle();
+                break;
+            case ClassIDType::Texture2D:
+                value = in.texture();
+                break;
+            case ClassIDType::Sprite:
+                value = in.sprite();
+                break;
+            case ClassIDType::Mesh:
+                value = in.mesh();
+                break;
+            case ClassIDType::AudioClip:
+                value = in.audio();
+                break;
+            case ClassIDType::Material:
+                value = in.material();
+                break;
+            case ClassIDType::MonoBehaviour:
+                value = in.mono();
+                break;
+            case ClassIDType::Shader: {
+                auto shader = in.shader();
+                if (tree && !tree->nodes.empty()) {
+                    auto fields = TypeTreeSerializer::fields(*tree, reader.reader());
+                    if (fields)
+                        for (auto &field : *fields) {
+                            Layout data(field.data, f);
+                            if (field.name == "m_Name" && field.level == 2)
+                                shader.name = data.aligned();
+                            if (field.name == "compressedBlob")
+                                shader.compressed_blob = data.bytes(data.u32());
+                        }
+                }
+                value = std::move(shader);
+                break;
+            }
+            default:
+                value = NamedObject{in.aligned()};
+            }
+        }
+        return CoreObject{std::move(reader), std::move(value)};
+    });
+}
+} // namespace assetstudio::unity

@@ -59,7 +59,29 @@ if(WIN32)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(assetstudio_core PUBLIC _FILE_OFFSET_BITS=64)
 endif()
-foreach(target assetstudio_core assetstudio_io)
+assetstudio_require_lz4()
+assetstudio_require_zstd()
+assetstudio_require_json()
+add_library(assetstudio_compression STATIC src/compression/Compression.cpp)
+add_library(assetstudio::compression ALIAS assetstudio_compression)
+target_link_libraries(assetstudio_compression PUBLIC assetstudio::core
+    PRIVATE lz4::lz4 assetstudio::zstd ZLIB::ZLIB LibLZMA::LibLZMA)
+
+add_library(assetstudio_unity STATIC
+    src/unity/versions/UnityVersion.cpp src/unity/bundles/BundleReader.cpp
+    src/unity/serialized/SerializedFile.cpp src/unity/typetree/TypeTree.cpp
+    src/unity/objects/ClassID.cpp src/unity/objects/ObjectBase.cpp
+    src/unity/objects/CoreObjects.cpp src/unity/assets/AssetDatabase.cpp)
+add_library(assetstudio::unity ALIAS assetstudio_unity)
+target_link_libraries(assetstudio_unity PUBLIC assetstudio::io assetstudio::compression
+    nlohmann_json::nlohmann_json)
+
+add_executable(assetstudio src/cli/main.cpp)
+target_link_libraries(assetstudio PRIVATE assetstudio::unity)
+target_compile_definitions(assetstudio PRIVATE ASSETSTUDIO_VERSION="${PROJECT_VERSION}")
+install(TARGETS assetstudio RUNTIME DESTINATION bin)
+
+foreach(target assetstudio_core assetstudio_io assetstudio_compression assetstudio_unity assetstudio)
     assetstudio_warnings(${target})
     assetstudio_sanitizers(${target})
 endforeach()
