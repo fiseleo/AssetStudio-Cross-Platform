@@ -333,15 +333,9 @@ Result<std::vector<const AssetRecord *>> AssetDatabase::query(const AssetQuery &
         return page;
     });
 }
-Result<AssetDatabase::Object> AssetDatabase::object(uint64_t id) {
-    return checked([&]() -> Object {
-        require(id && id <= records_.size(), "Unknown asset ID", ErrorCode::NotFound);
-        require(id > imported_, "Saved indexes are metadata only", ErrorCode::NotSupported);
-        auto hit = std::ranges::find_if(cache_, [&](auto &item) { return item.first == id; });
-        if (hit != cache_.end()) {
-            cache_.splice(cache_.begin(), cache_, hit);
-            return cache_.front().second;
-        }
+Result<std::shared_ptr<const SerializedFile>> AssetDatabase::source_file(uint64_t id) {
+    return checked([&] {
+        require(id > imported_ && id <= records_.size(), "Missing asset source", ErrorCode::NotFound);
         auto &a = records_[id - 1];
         auto route = std::prev(routes_.upper_bound(id));
         auto file = last_first_ == route->first ? last_file_.lock() : nullptr;
@@ -361,6 +355,21 @@ Result<AssetDatabase::Object> AssetDatabase::object(uint64_t id) {
         require(it->path_id == a.path_id && it->byte_start == a.file_offset &&
                     it->byte_size == a.serialized_size && it->class_id == a.class_id,
                 "Stale asset index");
+        return file;
+    });
+}
+Result<AssetDatabase::Object> AssetDatabase::object(uint64_t id) {
+    return checked([&]() -> Object {
+        require(id && id <= records_.size(), "Unknown asset ID", ErrorCode::NotFound);
+        require(id > imported_, "Saved indexes are metadata only", ErrorCode::NotSupported);
+        auto hit = std::ranges::find_if(cache_, [&](auto &item) { return item.first == id; });
+        if (hit != cache_.end()) {
+            cache_.splice(cache_.begin(), cache_, hit);
+            return cache_.front().second;
+        }
+        auto &a = records_[id - 1];
+        auto file = take(source_file(id));
+        size_t index = id - last_first_;
         auto size = a.serialized_size + uint64_t(file->header.metadata_size);
         while (!cache_.empty() && (cache_.size() >= 8 || cached_bytes_ + size > (64u << 20))) {
             auto &old = cache_.back().second->reader;
@@ -381,6 +390,7 @@ Result<ResourceFile> AssetDatabase::stream(uint64_t id, const StreamingInfo &str
         require(id > imported_ && id <= records_.size(), "Missing asset source", ErrorCode::NotFound);
         auto &a = records_[id - 1];
         auto leaf = [](std::string_view name) { return name.substr(name.find_last_of("/\\") + 1); };
+        require(!stream.path.contains(char(0)), "Invalid resource path");
         auto name = leaf(stream.path);
         require(resource(name) && name.find_first_of(":") == name.npos && name.find(char(0)) == name.npos,
                 "Invalid resource name");

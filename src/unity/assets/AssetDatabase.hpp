@@ -46,6 +46,7 @@ class AssetDatabase {
     const auto &records() const { return records_; }
     core::Result<std::vector<const AssetRecord *>>
     query(const AssetQuery &query = {}, const core::CancellationToken *cancel = nullptr) const;
+    core::Result<std::shared_ptr<const SerializedFile>> source_file(uint64_t asset_id);
     core::Result<Object> object(uint64_t asset_id);
     core::Result<ResourceFile> stream(uint64_t asset_id, const StreamingInfo &) const;
     core::VoidResult save_index(const std::filesystem::path &) const;

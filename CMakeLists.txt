@@ -76,8 +76,30 @@ add_library(assetstudio::unity ALIAS assetstudio_unity)
 target_link_libraries(assetstudio_unity PUBLIC assetstudio::io assetstudio::compression
     nlohmann_json::nlohmann_json)
 
+assetstudio_require_libdeflate()
+add_library(assetstudio_texture_blocks OBJECT src/texture/blocks/astc.cpp
+    src/texture/blocks/bcn.cpp src/texture/blocks/etc.cpp)
+target_include_directories(assetstudio_texture_blocks PRIVATE src)
+assetstudio_sanitizers(assetstudio_texture_blocks)
+add_library(assetstudio_texture STATIC src/texture/SimdTextureOps.cpp
+    src/texture/TextureDecoder.cpp src/texture/SpriteExtractor.cpp src/texture/ImageEncoder.cpp)
+target_link_libraries(assetstudio_texture PRIVATE assetstudio_texture_blocks assetstudio::libdeflate)
+add_library(assetstudio_mesh STATIC src/mesh/MeshDecoder.cpp src/mesh/MeshExporter.cpp)
+add_library(assetstudio_audio STATIC src/audio/AudioDecoder.cpp)
+add_library(assetstudio_shader STATIC src/shader/ShaderInspector.cpp)
+add_library(assetstudio_exporter STATIC src/exporter/PathSanitizer.cpp
+    src/exporter/Output.cpp src/exporter/PipelineExporter.cpp)
+foreach(module texture mesh audio shader exporter)
+    add_library(assetstudio::${module} ALIAS assetstudio_${module})
+    target_link_libraries(assetstudio_${module} PUBLIC assetstudio::unity)
+    assetstudio_warnings(assetstudio_${module})
+    assetstudio_sanitizers(assetstudio_${module})
+endforeach()
+target_link_libraries(assetstudio_exporter PUBLIC assetstudio::texture assetstudio::mesh
+    assetstudio::audio assetstudio::shader)
+
 add_executable(assetstudio src/cli/main.cpp)
-target_link_libraries(assetstudio PRIVATE assetstudio::unity)
+target_link_libraries(assetstudio PRIVATE assetstudio::exporter)
 target_compile_definitions(assetstudio PRIVATE ASSETSTUDIO_VERSION="${PROJECT_VERSION}")
 install(TARGETS assetstudio RUNTIME DESTINATION bin)
 

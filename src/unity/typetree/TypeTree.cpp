@@ -311,11 +311,11 @@ struct Walker {
 };
 } // namespace
 Result<Json> TypeTreeSerializer::dump(const TypeTree &tree, io::BinaryReader reader, size_t depth,
-                                      std::span<const SerializedType> refs) {
+                                      std::span<const SerializedType> refs, size_t memory_limit) {
     return checked([&]() -> Json {
         if (tree.nodes.empty())
             return {{"note", "TypeTree unavailable"}, {"size", reader.remaining()}};
-        Walker w{tree.nodes, Cursor({}), false, depth, 1000000, 64 << 20, {}};
+        Walker w{tree.nodes, Cursor({}), false, depth, 1000000, std::min<size_t>(memory_limit, 64u << 20), {}};
         w.r.r = reader;
         w.refs = refs;
         w.frame = std::ranges::any_of(tree.nodes, [](const auto &n) {

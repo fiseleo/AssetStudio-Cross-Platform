@@ -9,6 +9,8 @@ namespace assetstudio::unity {
 class ResourceFile {
     using Read = std::function<core::Result<io::ByteBuffer>(uint64_t, size_t)>;
     Read read_;
+    std::filesystem::path disk_path_;
+    uint64_t disk_offset_ = 0;
     uint64_t size_ = 0;
 
   public:
@@ -17,6 +19,9 @@ class ResourceFile {
     static core::Result<ResourceFile> open(const std::filesystem::path &,
                                            std::shared_ptr<io::TieredFileReader> reader = {});
     static ResourceFile memory(io::ByteBuffer);
+    // Empty for virtual, split, or compressed ranges.
+    const auto &disk_path() const { return disk_path_; }
+    uint64_t disk_offset() const { return disk_offset_; }
     uint64_t size() const { return size_; }
     core::Result<io::ByteBuffer> read_range(uint64_t, size_t) const;
     core::Result<ResourceFile> slice(uint64_t, uint64_t) const;

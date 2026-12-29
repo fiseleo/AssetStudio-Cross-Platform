@@ -27,7 +27,8 @@ struct SerializedType;
 class TypeTreeSerializer {
   public:
     static core::Result<nlohmann::json> dump(const TypeTree &, io::BinaryReader, size_t depth_limit = 64,
-                                             std::span<const SerializedType> refs = {});
+                                             std::span<const SerializedType> refs = {},
+                                             size_t memory_limit = 64u << 20);
     static const nlohmann::json *lookup(const nlohmann::json &, std::string_view path);
     static core::Result<std::vector<FieldView>> fields(const TypeTree &, io::BinaryReader);
 };

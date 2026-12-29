@@ -54,7 +54,7 @@ struct Layout : Cursor {
         }
         return b;
     }
-    Texture2D texture() {
+    Texture2D texture(bool header_only = false) {
         Texture2D t;
         t.name = aligned();
         if (v.at_least(2017, 3)) {
@@ -98,7 +98,12 @@ struct Layout : Cursor {
             skip(u32());
             align();
         }
-        t.image_data = bytes(u32());
+        auto length = u32();
+        if (header_only && length) {
+            t.stream = {r.pos(), length, {}};
+            return t;
+        }
+        t.image_data = bytes(length);
         align();
         if (v.at_least(5, 3) && (t.image_data.empty() || r.remaining()))
             t.stream = stream();
@@ -165,6 +170,25 @@ struct Layout : Cursor {
         m.vertex_count = u32();
         array(4);
         m.vertex_buffer = bytes(u32());
+        if (m.vertex_buffer.empty() && m.vertex_count && v.at_least(2018, 3) && r.remaining()) {
+            // Locate streamed vertices in stripped files without unpacking the compressed mesh.
+            align();
+            for (unsigned i = 0; i < 10; ++i) {
+                skip(i < 4 || i == 7 ? 12 : 4); // PackedFloatVector or PackedIntVector
+                skip(u32());
+                align();
+                skip(4); // bit size and padding
+            }
+            skip(4 + 24 + 4); // UV info, bounds and usage flags
+            if (v.at_least(2022, 1))
+                skip(4); // cooking options (or pre-bake flags after usage flags were removed)
+            for (int i = 0; i < 2; ++i) {
+                skip(u32());
+                align();
+            }
+            skip(8);
+            m.stream = stream();
+        }
         return m;
     }
     Material material() {
@@ -202,7 +226,7 @@ struct Layout : Cursor {
         s.sub_shader_count = count(4);
         return s;
     }
-    AudioClip audio() {
+    AudioClip audio(uint64_t object_size = 0) {
         AudioClip a;
         a.name = aligned();
         if (v.at_least(5)) {
@@ -223,13 +247,18 @@ struct Layout : Cursor {
             if (v.at_least(3, 2))
                 skip(4);
             a.stream.size = u32();
-            if (v.at_least(3, 2) && r.remaining() != ((a.stream.size + 3) & ~uint64_t(3))) {
+            auto remaining = object_size ? object_size - r.pos() : r.remaining();
+            if (v.at_least(3, 2) && remaining != ((a.stream.size + 3) & ~uint64_t(3))) {
                 a.stream.offset = u32();
                 a.stream.path = ".resS";
             }
         }
-        if (a.stream.path.empty())
-            a.audio_data = bytes(a.stream.size);
+        if (a.stream.path.empty()) {
+            if (object_size)
+                a.stream.offset = r.pos();
+            else
+                a.audio_data = bytes(a.stream.size);
+        }
         return a;
     }
 };
@@ -288,6 +317,26 @@ Mesh tree_mesh(Layout &in, const TypeTree &tree) {
     return m;
 }
 } // namespace
+Result<MediaHeader> media_header(const SerializedFile &file, const ResourceFile &raw, int32_t id) {
+    return checked([&]() -> MediaHeader {
+        // Most headers fit in the first page. Retry only for longer names or platform blobs.
+        auto parse = [&](size_t limit) {
+            return checked([&]() -> MediaHeader {
+                auto prefix = take(raw.read_range(0, std::min<uint64_t>(raw.size(), limit)));
+                Layout reader(prefix, file);
+                reader.editor();
+                if (id == int32_t(ClassIDType::Texture2D))
+                    return reader.texture(true);
+                require(id == int32_t(ClassIDType::AudioClip), "Invalid media class");
+                return reader.audio(raw.size());
+            });
+        };
+        auto header = parse(4096);
+        if (!header && header.error().code == ErrorCode::EndOfFile && raw.size() > 4096)
+            return take(parse(256 << 10));
+        return take(std::move(header));
+    });
+}
 Result<std::string> object_name(const SerializedFile &file, const ObjectInfo &obj) {
     auto prefix = [&](uint32_t length) {
         return checked([&]() -> std::string {

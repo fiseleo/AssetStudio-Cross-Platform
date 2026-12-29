@@ -19,9 +19,11 @@ Result<ResourceFile> ResourceFile::open(const fs::path &path,
             reader = std::make_shared<io::TieredFileReader>();
         if (path.extension() != ".split0") {
             auto size = fs::file_size(path);
-            return ResourceFile(size, [reader, path](uint64_t off, size_t len) {
+            ResourceFile result(size, [reader, path](uint64_t off, size_t len) {
                 return reader->read_range(path, off, len);
             });
+            result.disk_path_ = path;
+            return result;
         }
         struct Part {
             fs::path path;
@@ -83,9 +85,12 @@ Result<ByteBuffer> ResourceFile::read_range(uint64_t off, size_t len) const {
 Result<ResourceFile> ResourceFile::slice(uint64_t off, uint64_t len) const {
     return checked([&] {
         range(off, len, size_);
-        return ResourceFile(len, [file = *this, off](uint64_t start, size_t n) {
+        ResourceFile result(len, [file = *this, off](uint64_t start, size_t n) {
             return file.read_range(off + start, n);
         });
+        result.disk_path_ = disk_path_;
+        result.disk_offset_ = disk_offset_ + off;
+        return result;
     });
 }
 namespace {

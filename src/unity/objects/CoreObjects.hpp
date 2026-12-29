@@ -63,6 +63,9 @@ struct CoreObject {
     ObjectValue value;
     core::Result<nlohmann::json> dump() const { return reader.dump(); }
 };
+// Parse only a media header. An empty stream path means an offset within the object.
+using MediaHeader = std::variant<Texture2D, AudioClip>;
+core::Result<MediaHeader> media_header(const SerializedFile &, const ResourceFile &, int32_t class_id);
 core::Result<CoreObject> parse_object(ObjectReader);
 core::Result<std::string> object_name(const SerializedFile &, const ObjectInfo &);
 } // namespace assetstudio::unity
