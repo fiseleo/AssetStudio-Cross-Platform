@@ -1,0 +1,7 @@
+{
+  "name": "assetstudio-native",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "zlib", "liblzma", "lz4", "zstd", "libdeflate", "spdlog", "nlohmann-json", "glm", "gtest"
+  ]
+}

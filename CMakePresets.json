@@ -1,0 +1,30 @@
+{
+  "version": 5,
+  "configurePresets": [
+    {
+      "name": "base", "hidden": true, "generator": "Ninja",
+      "environment": {
+        "CCACHE_DIR": "$penv{HOME}/assetstudio-dev/shared-cache/ccache",
+        "FETCHCONTENT_BASE_DIR": "$penv{HOME}/assetstudio-dev/shared-cache/fetchcontent"
+      },
+      "cacheVariables": { "ASSETSTUDIO_BUILD_TESTS": "ON" }
+    },
+    {
+      "name": "debug-asan", "inherits": "base", "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "ASSETSTUDIO_ENABLE_SANITIZERS": "ON" }
+    },
+    {
+      "name": "release", "inherits": "base", "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "ASSETSTUDIO_NATIVE": "ON" }
+    },
+    {
+      "name": "release-portable", "inherits": "release", "binaryDir": "${sourceDir}/build-release-portable",
+      "cacheVariables": { "ASSETSTUDIO_NATIVE": "OFF" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug-asan", "configurePreset": "debug-asan" },
+    { "name": "release", "configurePreset": "release" },
+    { "name": "release-portable", "configurePreset": "release-portable" }
+  ]
+}
