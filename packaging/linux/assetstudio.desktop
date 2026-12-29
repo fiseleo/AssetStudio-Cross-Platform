@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=AssetStudio Native
+GenericName=Unity Asset Viewer
+Comment=Browse, inspect, and export assets from Unity AssetBundles and serialized files
+Exec=assetstudio-gui %F
+TryExec=assetstudio-gui
+Icon=assetstudio
+Terminal=false
+Categories=Graphics;Viewer;
+Keywords=Unity;AssetBundle;Asset;Viewer;Export;Inspect;
+StartupNotify=true
+StartupWMClass=assetstudio-gui
+MimeType=application/x-unity-assetbundle;

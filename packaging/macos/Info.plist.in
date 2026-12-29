@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  CMake configure_file(... @ONLY) template for AssetStudio Native.app/Contents/Info.plist.
+
+  Variables expected at configure time:
+    PROJECT_NAME                     from project(AssetStudioNative ...)
+    PROJECT_VERSION                  from project(... VERSION x.y.z)
+    ASSETSTUDIO_EXECUTABLE_NAME      executable inside Contents/MacOS (for example assetstudio-gui)
+    ASSETSTUDIO_BUNDLE_IDENTIFIER    reverse-DNS bundle id (for example com.assetstudio.native)
+    ASSETSTUDIO_MIN_SYSTEM_VERSION   minimum macOS version (for example 12.0)
+    ASSETSTUDIO_COPYRIGHT            human-readable copyright notice
+
+  packaging/macos/package-dmg.sh substitutes the same variables with defaults when a
+  preconfigured Info.plist is not already present in the staged app bundle.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>AssetStudio Native</string>
+  <key>CFBundleExecutable</key>
+  <string>@ASSETSTUDIO_EXECUTABLE_NAME@</string>
+  <key>CFBundleIdentifier</key>
+  <string>@ASSETSTUDIO_BUNDLE_IDENTIFIER@</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>@PROJECT_NAME@</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@PROJECT_VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@PROJECT_VERSION@</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.graphics-design</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>@ASSETSTUDIO_MIN_SYSTEM_VERSION@</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>@ASSETSTUDIO_COPYRIGHT@</string>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+  <key>CFBundleSupportedPlatforms</key>
+  <array>
+    <string>MacOSX</string>
+  </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Unity AssetBundle</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>bundle</string>
+        <string>unity3d</string>
+        <string>assets</string>
+        <string>resource</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

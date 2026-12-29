@@ -1,0 +1,237 @@
+name: CI
+
+"on":
+  push:
+    branches: ["native-rewrite", "main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+  CCACHE_COMPRESS: "true"
+  CCACHE_NOHASHDIR: "true"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+            artifact: assetstudio-native-linux-x86_64
+          - os: windows-latest
+            name: windows-x64
+            artifact: assetstudio-native-windows-x64
+          - os: macos-latest
+            name: macos-arm64
+            artifact: assetstudio-native-macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies (Qt6, Vulkan/lavapipe)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache pkg-config ca-certificates xvfb \
+            qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            liburing-dev
+          icd="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
+          if [ -n "$icd" ]; then
+            echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+            echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          fi
+          echo "QT_QPA_PLATFORM=offscreen" >> "$GITHUB_ENV"
+
+      - name: Install Windows dependencies (Ninja, ccache)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ninja ccache -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Set up MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install macOS dependencies (ccache, MoltenVK)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install ninja ccache molten-vk
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "macOS runner architecture: $(uname -m)"
+          icd="$(brew --prefix molten-vk)/share/vulkan/icd.d/MoltenVK_icd.json"
+          if [ -f "$icd" ]; then
+            echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+            echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          fi
+          moltenvk_lib="$(brew --prefix molten-vk)/lib/libMoltenVK.dylib"
+          if [ -f "$moltenvk_lib" ]; then
+            echo "MoltenVK library: $moltenvk_lib"
+          fi
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-ccache-${{ hashFiles('CMakeLists.txt', 'cmake/**/*', 'src/**/*', 'vcpkg.json') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-
+
+      - name: Configure Linux Debug ASan/UBSan (Qt6 + Vulkan)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DASSETSTUDIO_ENABLE_SANITIZERS=ON \
+            -DASSETSTUDIO_ENABLE_TSAN=OFF \
+            -DASSETSTUDIO_ENABLE_GUI=ON \
+            -DASSETSTUDIO_ENABLE_VULKAN=ON \
+            -DASSETSTUDIO_ENABLE_IO_URING=AUTO \
+            -DASSETSTUDIO_BUILD_TESTS=ON \
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF \
+            -DASSETSTUDIO_NATIVE=OFF
+
+      - name: Build and test Linux Debug ASan/UBSan
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake --build build-asan --parallel
+          ctest --test-dir build-asan --output-on-failure --no-tests=ignore
+
+      - name: Configure Linux Release (Qt6 + Vulkan)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASSETSTUDIO_ENABLE_SANITIZERS=OFF \
+            -DASSETSTUDIO_ENABLE_GUI=ON \
+            -DASSETSTUDIO_ENABLE_VULKAN=ON \
+            -DASSETSTUDIO_ENABLE_IO_URING=AUTO \
+            -DASSETSTUDIO_BUILD_TESTS=ON \
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF \
+            -DASSETSTUDIO_NATIVE=OFF
+
+      - name: Build and test Linux Release
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake --build build-release --parallel
+          ctest --test-dir build-release --output-on-failure --no-tests=ignore
+
+      - name: Configure Windows Release (MSVC/Ninja)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S . -B build-release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DASSETSTUDIO_ENABLE_SANITIZERS=OFF `
+            -DASSETSTUDIO_ENABLE_GUI=AUTO `
+            -DASSETSTUDIO_ENABLE_VULKAN=AUTO `
+            -DASSETSTUDIO_ENABLE_IO_URING=OFF `
+            -DASSETSTUDIO_BUILD_TESTS=ON `
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF `
+            -DASSETSTUDIO_NATIVE=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and test Windows Release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake --build build-release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-release --output-on-failure --no-tests=ignore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Configure macOS Release (arm64 + MoltenVK)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASSETSTUDIO_ENABLE_SANITIZERS=OFF \
+            -DASSETSTUDIO_ENABLE_GUI=AUTO \
+            -DASSETSTUDIO_ENABLE_VULKAN=ON \
+            -DASSETSTUDIO_ENABLE_IO_URING=OFF \
+            -DASSETSTUDIO_BUILD_TESTS=ON \
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF \
+            -DASSETSTUDIO_NATIVE=OFF
+
+      - name: Build and test macOS Release
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cmake --build build-release --parallel
+          ctest --test-dir build-release --output-on-failure --no-tests=ignore
+
+      - name: CLI smoke check (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bin="$(find build-release -type f -name assetstudio 2>/dev/null | head -n 1 || true)"
+          if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+            echo "::error::assetstudio CLI executable not found under build-release" >&2
+            exit 1
+          fi
+          echo "Smoke testing: $bin"
+          "$bin" --help >/dev/null
+
+      - name: CLI smoke check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = Get-ChildItem -Path build-release -Recurse -Filter assetstudio.exe -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\CMakeFiles\\' } |
+            Select-Object -First 1
+          if (-not $bin) { throw "assetstudio.exe not found under build-release" }
+          Write-Host "Smoke testing: $($bin.FullName)"
+          & $bin.FullName --help
+          if ($LASTEXITCODE -ne 0) { throw "assetstudio --help failed with exit code $LASTEXITCODE" }
+
+      - name: CLI smoke check (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bin="$(find build-release -type f -name assetstudio 2>/dev/null | head -n 1 || true)"
+          if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+            echo "::error::assetstudio CLI executable not found under build-release" >&2
+            exit 1
+          fi
+          echo "Smoke testing: $bin"
+          "$bin" --help >/dev/null
+
+      - name: Install staging prefix
+        shell: bash
+        run: cmake --install build-release --prefix build-release/install
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: build-release/install
+          if-no-files-found: error
+          retention-days: 14
