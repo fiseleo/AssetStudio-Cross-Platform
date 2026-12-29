@@ -10,7 +10,7 @@
 | Phase 1 | Foundation (CMake, C++23, Core, Tiered IO, ThreadPool, `verify.sh`) | Done | `f547fd3` + tests | 33 src/build files + 69/69 GTest unit tests passing under ASan/UBSan, 0 warnings |
 | Phase 2 | Unity Core (Compression, UnityFS, SerializedFile, TypeTree, AssetDB, CLI) | Done | `007df5c` + tests | Real testdata verified (5 local v8 bundles = 39,691 objs, `AssetBundles` = 887, `PlayerWithTypeTreesV26` = 503, `LegacyFormats` = 438); 47/47 GTest passing under ASan/UBSan, 0 warnings |
 | Phase 3 | Asset Processing & Bounded Pipeline Exporter | Done | `e094ca6` + tests | 44 files, 41,079 real assets exported (2 isolated missing `.resS`); 291 files/s @ 64 MiB budget; `--skip-existing` 887/887 0B I/O; 38/38 GTest passing under ASan/UBSan, 0 warnings |
-| Phase 4 | GUI (`gui/core`, Qt 6 Widgets, i18n, offscreen tests) | Code Done / Testing | `58e3a59` | `assetstudio_gui_core` (zero Qt) + real `assetstudio-gui` built with Qt 6.10.2 (0 warnings, 200k-row virtual table, Qt-free AUTO fallback verified); `dsh` writing GTest/QTest suites |
+| Phase 4 | GUI (`gui/core`, Qt 6 Widgets, i18n, offscreen tests) | Done | `58e3a59` + tests | `assetstudio_gui_core` + real Qt 6.10.2 `assetstudio-gui` (0 warnings); 31/31 GTest/offscreen Qt tests passing under ASan/UBSan |
 | Phase 5 | Vulkan Headless Offscreen Renderer & lavapipe tests | Code Done / Testing | (this commit) | Dynamic `dlopen` Vulkan + SPIR-V 1.0 shaders + `validation=1` & sync validation 0 errors on lavapipe (LLVM 22.1.2); Checkerboard/Lit/Normals/UV/Wireframe/MSAA 4x/Animation (`x=63.5→89.25`) verified, 0 warnings |
 | Phase 6 | Feature Parity, Optimization & Benchmarks | In progress | — | `codex` implementing Cubemap/2DArray/3D, Addressables `catalog.json`, batch block-reuse, benchmark harness |
 | Phase 7 | Packaging, 3-OS CI, Licenses & Final Docs | Pending | — | — |
@@ -46,4 +46,5 @@ sudo apt install -y liburing-dev
 ## Decisions & Blockers Log
 
 - Dependency strategy: use system `ZLIB::ZLIB` and `LibLZMA::LibLZMA`; resolve `googletest`, `spdlog`, `nlohmann_json`, `glm`, `lz4`, `zstd`, `libdeflate`, and `Vulkan-Headers` via `find_package(... QUIET)` with `FetchContent` fallback cached in `$FETCHCONTENT_BASE_DIR`.
+- Worker fallback: `codex` (`gpt-6.3-astra`) hit its OpenAI usage limit mid-Phase 6 ("try again at 7:57 AM") after completing Phases 1–5 and partial Phase 6 (`MultiSliceTexture`, `BundleReader` block cache stats, `AssetDatabase` archive caching, `AddressablesCatalog.hpp`). Switched remaining Phase 6–7 work seamlessly to `dsh` + Commander per plan rules.
 - Git safety: never stage `testdata/`, `testdata/local/`, or `build*`; never touch `main`.
