@@ -108,7 +108,7 @@ add_library(assetstudio_unity STATIC
     src/unity/versions/UnityVersion.cpp src/unity/bundles/BundleReader.cpp
     src/unity/serialized/SerializedFile.cpp src/unity/typetree/TypeTree.cpp
     src/unity/objects/ClassID.cpp src/unity/objects/ObjectBase.cpp
-    src/unity/objects/CoreObjects.cpp src/unity/assets/AssetDatabase.cpp)
+    src/unity/addressables/AddressablesCatalog.cpp src/unity/objects/CoreObjects.cpp src/unity/assets/AssetDatabase.cpp)
 add_library(assetstudio::unity ALIAS assetstudio_unity)
 target_link_libraries(assetstudio_unity PUBLIC assetstudio::io assetstudio::compression
     nlohmann_json::nlohmann_json)
@@ -119,7 +119,7 @@ add_library(assetstudio_texture_blocks OBJECT src/texture/blocks/astc.cpp
 target_include_directories(assetstudio_texture_blocks PRIVATE src)
 assetstudio_sanitizers(assetstudio_texture_blocks)
 add_library(assetstudio_texture STATIC src/texture/SimdTextureOps.cpp
-    src/texture/TextureDecoder.cpp src/texture/SpriteExtractor.cpp src/texture/ImageEncoder.cpp)
+    src/texture/MultiSliceTexture.cpp src/texture/TextureDecoder.cpp src/texture/SpriteExtractor.cpp src/texture/ImageEncoder.cpp)
 target_link_libraries(assetstudio_texture PRIVATE assetstudio_texture_blocks assetstudio::libdeflate)
 add_library(assetstudio_mesh STATIC src/mesh/MeshDecoder.cpp src/mesh/MeshExporter.cpp)
 add_library(assetstudio_audio STATIC src/audio/AudioDecoder.cpp)
@@ -193,3 +193,20 @@ endif()
 if(ASSETSTUDIO_BUILD_BENCHMARKS AND EXISTS "${PROJECT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
     add_subdirectory(benchmarks)
 endif()
+
+set(CPACK_PACKAGE_NAME "assetstudio-native")
+set(CPACK_PACKAGE_VENDOR "AssetStudio Native Contributors")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Cross-platform C++23 Unity asset browser, inspector, and exporter")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "AssetStudio Native Contributors")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_SECTION "graphics")
+if(WIN32)
+    set(CPACK_GENERATOR "ZIP")
+elseif(APPLE)
+    set(CPACK_GENERATOR "DragNDrop;TGZ")
+else()
+    set(CPACK_GENERATOR "DEB;TGZ")
+endif()
+include(CPack)

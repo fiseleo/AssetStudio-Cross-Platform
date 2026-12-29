@@ -34,25 +34,27 @@
 | FMOD Engine | Optional `libfmod.so` / `fmod*.dll` | Proprietary (no SPDX) | User-supplied under FMOD terms; optional audio path. |
 | C# NuGet packages in ref | Avalonia 11.3.12, Silk.NET.Vulkan 2.23.0, NVorbis 0.10.5, Fmod5Sharp 3.1.0, Kyaru.Texture2DDecoder 0.17.0, Mono.Cecil 0.11.5, ImageSharp.Drawing, Vortice.D3DCompiler, MessagePack, Newtonsoft.Json, ZstdSharp.Port, System.CommandLine, xUnit | Per-package (not recorded in ref repo) | Not planned runtime dependencies of the C++ rewrite; audit package licenses if any code is ported. |
 
-## 3. Planned C++23 Dependencies
+## 3. C++23 Dependencies (Reconciled with `cmake/Dependencies.cmake`)
 
-Resolution strategy per `PROGRESS.md`: use system `ZLIB::ZLIB` and `LibLZMA::LibLZMA`; resolve
+Resolution strategy: use system `ZLIB::ZLIB` and `LibLZMA::LibLZMA`; resolve
 `googletest`, `spdlog`, `nlohmann_json`, `glm`, `lz4`, `zstd`, `libdeflate`, and `Vulkan-Headers`
-via `find_package(... QUIET)` with cached `FetchContent` fallback.
+via `find_package(... QUIET)` with cached `FetchContent` fallback (`$FETCHCONTENT_BASE_DIR`).
 
-| Dependency | Planned use | SPDX identifier | Version / source notes |
+| Dependency | Module / use | SPDX identifier | Pinned version / source notes |
 | --- | --- | --- | --- |
-| ZLIB | deflate/zlib stream handling | `Zlib` | System `zlib1g-dev` 1.3.1 (`ZLIB::ZLIB`); system copyright lists Zlib. |
-| liblzma (XZ Utils) | LZMA blocks and `.tpk` decompression | `0BSD` | System `liblzma-dev` 5.8.3 (`LibLZMA::LibLZMA`); system copyright lists 0BSD for liblzma. |
-| lz4 | UnityFS LZ4/LZ4HC blocks | `BSD-2-Clause` | Runtime `liblz4.so.1` 1.10.0; confirm BSD-2-Clause headers when vendoring. |
-| zstd | UnityFS Zstd blocks | `BSD-3-Clause OR GPL-2.0-only` | Runtime `libzstd.so.1` 1.5.7; choose `BSD-3-Clause`; note dual license. |
-| libdeflate | Fast zlib/deflate and PNG compression path | `MIT` | Runtime `libdeflate.so.0` 1.23; system copyright uses Debian name “Expat” (= MIT). |
-| spdlog | Logging (`as_core`) | `MIT` | Upstream LICENSE; note bundled/used `fmt` is also `MIT` (stated in spdlog LICENSE). |
-| nlohmann/json | JSON parse/dump, Addressables catalogs, config | `MIT` | Upstream `LICENSE.MIT`. |
-| GLM | Math/vector/matrix types | `MIT` | Upstream `copying.txt` offers Happy Bunny License or MIT; select `MIT`. |
-| GoogleTest | Unit tests | `BSD-3-Clause` | Upstream LICENSE (© Google Inc.); test-only dependency. |
-| Qt 6 Widgets (`qt6-base-dev`) | `as_gui_qt` only | `LGPL-3.0-only OR GPL-3.0-only` (plus commercial option from Qt Company) | Official Qt 6 licensing page: LGPLv3 (or GPLv3) or commercial; some modules are GPLv3-only; Qt tools are GPLv3 with Qt GPL exception 1.0. Dynamically link and ship license/relinking info. Not yet installed on host (`PROGRESS.md`). |
-| Vulkan-Headers | `as_renderer_vulkan` only | `Apache-2.0 OR MIT` | Upstream `LICENSE.md`: files fall under Apache-2.0 or MIT (MIT files also Apache-2.0); include notices and Apache-2.0 terms. Renderer runs on system Vulkan loader/lavapipe; macOS uses MoltenVK (verify its license separately before bundling). |
+| ZLIB | deflate/zlib streams (`assetstudio_compression`) | `Zlib` | System `ZLIB::ZLIB` (host `1.3.1`). |
+| liblzma (XZ Utils) | Unity raw LZMA1 & `.lzma` (`assetstudio_compression`) | `0BSD` | System `LibLZMA::LibLZMA` (host `5.8.3`). |
+| lz4 | UnityFS LZ4/LZ4HC blocks (`assetstudio_compression`) | `BSD-2-Clause` | `lz4/lz4` `v1.10.0` (static `lib/lz4.c` + `lib/lz4hc.c`). |
+| zstd | UnityFS Zstd blocks (`assetstudio_compression`) | `BSD-3-Clause OR GPL-2.0-only` | `facebook/zstd` `v1.5.6` (choose `BSD-3-Clause`). |
+| libdeflate | Fast zlib/deflate & PNG encoding (`assetstudio_texture`, `assetstudio_compression`) | `MIT` | `ebiggers/libdeflate` `v1.22` (static). |
+| spdlog | Logging (`assetstudio_core`) | `MIT` | `gabime/spdlog` `v1.15.0` (uses MIT `fmt`). |
+| nlohmann/json | JSON parse/dump, Addressables, config, i18n | `MIT` | `nlohmann/json` `v3.11.3`. |
+| GLM | Vector/matrix/quaternion math (`assetstudio_renderer_core`) | `MIT` | `g-truc/glm` `1.0.1` (select MIT from dual Happy Bunny / MIT license). |
+| GoogleTest | Unit & integration tests (`tests/*`) | `BSD-3-Clause` | `google/googletest` `v1.15.2` (test-only, `BUILD_GMOCK=OFF`). |
+| Vulkan-Headers | Dynamic Vulkan backend headers (`assetstudio_renderer_vulkan`) | `Apache-2.0 OR MIT` | `KhronosGroup/Vulkan-Headers` `v1.4.304` (header-only; loaded at runtime via `dlopen("libvulkan.so.1")` / `LoadLibrary`). |
+| Qt 6 Widgets | Optional GUI frontend (`assetstudio-gui`) | `LGPL-3.0-only OR GPL-3.0-only` | Host `Qt 6.10.2` (Core, Gui, Widgets, Test). Dynamically linked; preserve relinking ability. |
+| Embedded texture block decoders | `src/texture/blocks/` (ASTC, BCn, ETC) | `MIT` | See [src/texture/blocks/LICENSE](../src/texture/blocks/LICENSE) (© 2016 Radu, 2016–2020 Perfare, 2022 Kiruya Momochi). |
+| liburing | Optional Linux async I/O backend (`ASSETSTUDIO_HAS_IO_URING`) | `MIT` (or `LGPL-2.1-only` for older parts; check distro copyright) | System `<liburing.h>` / `liburing` when present. |
 
 ## 4. Compliance and Release Notes
 
