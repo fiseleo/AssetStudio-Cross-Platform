@@ -10,6 +10,7 @@ struct DirEntry {
     bool is_dir;
     bool is_symlink;
     std::optional<std::uintmax_t> file_size_hint;
+    bool is_regular = false;
 };
 
 class DirectoryScanner {

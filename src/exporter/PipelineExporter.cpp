@@ -5,6 +5,7 @@
 #include "mesh/MeshExporter.hpp"
 #include "texture/SpriteExtractor.hpp"
 #include "texture/ImageEncoder.hpp"
+#include "texture/MultiSliceTexture.hpp"
 #include "shader/ShaderInspector.hpp"
 #include "unity/Parse.hpp"
 #include "core/OsPriority.hpp"
@@ -25,6 +26,9 @@ std::string format(const AssetRecord &a, const ExportOptions &o) {
     if (f.empty() || f == "auto") {
         switch (a.class_id) {
         case 28:
+        case 89:
+        case 117:
+        case 187:
         case 213:
             return "png";
         case 43:
@@ -45,7 +49,9 @@ std::string format(const AssetRecord &a, const ExportOptions &o) {
         return a.class_id == 83 ? "fsb" : a.class_id == 329 ? "video" : a.class_id == 49 ? "txt" : "bin";
     require(f == "bin" || f == "json" || (a.class_id == 49 && (f == "txt" || f == "text")) ||
                 (a.class_id == 48 && (f == "shader" || f == "txt")) ||
-                ((a.class_id == 28 || a.class_id == 213) && (f == "png" || f == "bmp" || f == "tga")) ||
+                ((a.class_id == 28 || a.class_id == 213 || a.class_id == 89 ||
+                  a.class_id == 117 || a.class_id == 187) &&
+                 (f == "png" || f == "bmp" || f == "tga")) ||
                 (a.class_id == 28 && f == "dds") ||
                 (a.class_id == 43 && (f == "glb" || f == "gltf" || f == "obj")) ||
                 (a.class_id == 83 &&
@@ -111,6 +117,62 @@ Output media(const AssetDatabase &db, const AssetRecord &a, const SerializedFile
         bytes += take(TextureDecoder::level_size(f, std::max(w >> i, 1u), std::max(h >> i, 1u)));
     return {std::move(dds), take(payload(t.stream).slice(0, bytes))};
 }
+bool cube_texture(int32_t class_id) { return class_id == 89; }
+bool slice_texture(int32_t class_id) { return class_id == 117 || class_id == 187; }
+bool multi_texture(int32_t class_id) {
+    return cube_texture(class_id) || slice_texture(class_id);
+}
+TextureFormat texture_format(const Texture2D &t) {
+    if (t.graphics_format) {
+        auto mapped = graphics_format_to_texture_format(t.format);
+        if (mapped != TextureFormat::Unknown)
+            return mapped;
+    }
+    return TextureFormat(t.format);
+}
+uint32_t texture_depth(int32_t class_id, const Texture2D &t) {
+    if (cube_texture(class_id))
+        return 6;
+    require(t.depth > 0, "Invalid texture depth");
+    return uint32_t(t.depth);
+}
+struct RawTexture {
+    io::ByteBuffer owned;
+    ByteView data;
+};
+RawTexture texture_raw(const AssetDatabase &db, const Texture2D &t, uint64_t id, size_t total) {
+    RawTexture result;
+    if (t.image_data.empty()) {
+        result.owned = take(take(db.stream(id, t.stream)).read_range(0, total));
+        result.data = result.owned;
+    } else {
+        range(0, total, t.image_data.size());
+        result.data = t.image_data.subspan(0, total);
+    }
+    return result;
+}
+Result<std::vector<DecodedImage>> decode_texture_slices(const AssetDatabase &db,
+                                                        const Texture2D &t, int32_t class_id,
+                                                        uint64_t id, bool flip) {
+    return checked([&] {
+        require(t.width > 0 && t.height > 0, "Invalid texture dimensions");
+        const auto w = uint32_t(t.width), h = uint32_t(t.height);
+        const auto f = texture_format(t);
+        const auto m = uint32_t(std::max(t.mip_count, 1));
+        const auto depth = texture_depth(class_id, t);
+        const auto layout = class_id == 117 ? SliceLayout::Volume : SliceLayout::Array;
+        auto pitch = take(slice_pitch(f, w, h, depth, m, layout));
+        auto raw = texture_raw(db, t, id, pitch.total_bytes);
+        return take(decode_texture_array_slices(raw.data, f, w, h, depth, m, flip, layout));
+    });
+}
+Buffer encode_image(const DecodedImage &d, const std::string &fmt, ExportPreset preset) {
+    if (fmt == "bmp")
+        return take(ImageEncoder::bmp(d));
+    if (fmt == "tga")
+        return take(ImageEncoder::tga(d));
+    return take(ImageEncoder::png(d, preset));
+}
 struct Job {
     const AssetRecord *asset;
     fs::path path;
@@ -120,6 +182,7 @@ struct Job {
     uint64_t id, read;
     size_t workspace = 0;
     MemoryReservation charge, input;
+    bool slices = false;
 };
 void sprite(AssetDatabase &db, Job &j) {
     auto &s = std::get<Sprite>(j.object->value);
@@ -198,12 +261,29 @@ size_t estimate(Job &j, const ExportOptions &o) {
     else if (auto *t = std::get_if<Texture2D>(&value)) {
         require(t->width > 0 && t->height > 0, "Invalid texture size");
         auto w = uint32_t(t->width), h = uint32_t(t->height);
-        auto size = take(TextureDecoder::level_size(TextureFormat(t->format), w, h));
-        if (t->image_data.empty())
-            j.read += size;
-        auto pixels = uint64_t(w) * h * 4;
-        n = std::max(pixels + size, pixels * (j.fmt == "png" ? 3 : 2) + 3 * h +
-                                        uint64_t(o.preset == ExportPreset::Small ? 8 : 3) * 1024 * 1024);
+        const auto class_id = j.object->reader.info().class_id;
+        const auto f = texture_format(*t);
+        const auto extra = uint64_t(o.preset == ExportPreset::Small ? 8 : 3) * 1024 * 1024;
+        if (multi_texture(class_id)) {
+            const auto depth = texture_depth(class_id, *t);
+            const auto mips = uint32_t(std::max(t->mip_count, 1));
+            const auto layout = class_id == 117 ? SliceLayout::Volume : SliceLayout::Array;
+            auto pitch = take(slice_pitch(f, w, h, depth, mips, layout));
+            if (t->image_data.empty())
+                j.read += pitch.total_bytes;
+            const uint64_t image_bytes = uint64_t(w) * h * 4;
+            const uint64_t decoded =
+                cube_texture(class_id) ? image_bytes * 18 : image_bytes * depth;
+            const uint64_t factor = j.fmt == "png" ? 3 : 2;
+            n = std::max(decoded + pitch.total_bytes,
+                         decoded * (factor + 1) + image_bytes * 3 + extra);
+        } else {
+            auto size = take(TextureDecoder::level_size(f, w, h));
+            if (t->image_data.empty())
+                j.read += size;
+            auto pixels = uint64_t(w) * h * 4;
+            n = std::max(pixels + size, pixels * (j.fmt == "png" ? 3 : 2) + 3 * h + extra);
+        }
     } else if (auto *m = std::get_if<Mesh>(&value)) {
         if (m->vertex_buffer.empty()) {
             require(m->stream.size <= compression::default_limit, "Vertex buffer too large");
@@ -227,11 +307,11 @@ size_t estimate(Job &j, const ExportOptions &o) {
 Buffer bytes(const std::string &s) {
     return {s.begin(), s.end()};
 }
-Buffer encode(const AssetDatabase &db, const Job &j, ExportPreset preset) {
+std::vector<Output> encode(const AssetDatabase &db, const Job &j, ExportPreset preset) {
     auto &o = *j.object;
     auto &f = j.fmt;
     if (std::holds_alternative<Shader>(o.value))
-        return bytes(take(shader::ShaderInspector::dump(o, f == "json", j.workspace / 8)));
+        return {{bytes(take(shader::ShaderInspector::dump(o, f == "json", j.workspace / 8))), {}}};
     if (f == "json") {
         const auto &file = o.reader.file();
         auto tree = file.tree(o.reader.info());
@@ -239,17 +319,30 @@ Buffer encode(const AssetDatabase &db, const Job &j, ExportPreset preset) {
                          ? take(TypeTreeSerializer::dump(*tree, o.reader.reader(), 64, file.ref_types,
                                                          j.workspace / 3))
                          : take(o.dump());
-        return bytes(value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        return {{bytes(value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)), {}}};
     }
     if (auto *t = std::get_if<Texture2D>(&o.value)) {
+        const auto class_id = o.reader.info().class_id;
+        if (cube_texture(class_id)) {
+            auto faces = take(decode_texture_slices(db, *t, class_id, j.id, true));
+            auto cross = take(compose_cubemap_cross(faces));
+            return {{encode_image(cross, f, preset), {}}};
+        }
+        if (slice_texture(class_id)) {
+            auto slices = take(decode_texture_slices(db, *t, class_id, j.id, true));
+            std::vector<Output> out;
+            out.reserve(slices.size());
+            for (auto &slice : slices) {
+                out.push_back({encode_image(slice, f, preset), {}});
+                slice.rgba.clear();
+                slice.rgba.shrink_to_fit();
+            }
+            return out;
+        }
         auto d = take(TextureDecoder::decode(*t, db, j.id));
         if (j.crop)
             d = take(SpriteExtractor::crop(d, *j.crop));
-        if (f == "bmp")
-            return take(ImageEncoder::bmp(d));
-        if (f == "tga")
-            return take(ImageEncoder::tga(d));
-        return take(ImageEncoder::png(d, preset));
+        return {{encode_image(d, f, preset), {}}};
     }
     if (auto *m = std::get_if<Mesh>(&o.value)) {
         io::ByteBuffer data;
@@ -257,8 +350,9 @@ Buffer encode(const AssetDatabase &db, const Job &j, ExportPreset preset) {
             data = take(take(db.stream(j.id, m->stream)).read_range(0, size_t(m->stream.size)));
         auto d = take(mesh::MeshDecoder::decode(o, data, j.workspace / 3));
         if (f == "glb")
-            return take(mesh::MeshExporter::glb(d));
-        return bytes(take(f == "obj" ? mesh::MeshExporter::obj(d) : mesh::MeshExporter::gltf(d)));
+            return {{take(mesh::MeshExporter::glb(d)), {}}};
+        return {{bytes(take(f == "obj" ? mesh::MeshExporter::obj(d) : mesh::MeshExporter::gltf(d))),
+                 {}}};
     }
     auto &a = std::get<AudioClip>(o.value);
     io::ByteBuffer data;
@@ -275,14 +369,15 @@ Buffer encode(const AssetDatabase &db, const Job &j, ExportPreset preset) {
                     (f == "mp3" && s.codec == MPEG) || (f == "ogg" && s.codec == Vorbis) ||
                     (f == "fadpcm" && s.codec == FADPCM),
                 "Sample codec does not match format");
-        return take(audio::AudioDecoder::extract(s));
+        return {{take(audio::AudioDecoder::extract(s)), {}}};
     }
     if (f == "wav") {
         require(a.format == 0, "Not PCM audio");
-        return take(audio::AudioDecoder::wav(b, uint32_t(a.channels), uint32_t(a.frequency),
-                                             uint32_t(a.bits_per_sample)));
+        return {{take(audio::AudioDecoder::wav(b, uint32_t(a.channels), uint32_t(a.frequency),
+                                              uint32_t(a.bits_per_sample))),
+                 {}}};
     }
-    return take(audio::AudioDecoder::pass_through(b));
+    return {{take(audio::AudioDecoder::pass_through(b)), {}}};
 }
 struct Stats {
     std::mutex mutex;
@@ -298,12 +393,12 @@ struct Stats {
         std::lock_guard lock(mutex);
         ++report.skipped;
     }
-    void success(const Job &job, const Output &out) {
+    void success(const Job &job, uint64_t written, bool pass_through) {
         std::lock_guard lock(mutex);
         ++report.exported;
         report.bytes_read += job.read;
-        report.bytes_written += out.size();
-        report.pass_through_count += out.raw.has_value();
+        report.bytes_written += written;
+        report.pass_through_count += pass_through;
     }
 };
 } // namespace
@@ -314,6 +409,16 @@ Result<DecodedImage> PipelineExporter::preview(AssetDatabase &db, const AssetRec
             sprite(db, job);
         auto t = std::get_if<Texture2D>(&job.object->value);
         require(t, "No image preview", ErrorCode::NotSupported);
+        const auto class_id = job.object->reader.info().class_id;
+        if (cube_texture(class_id)) {
+            auto faces = take(decode_texture_slices(db, *t, class_id, job.id, true));
+            return take(compose_cubemap_cross(faces));
+        }
+        if (slice_texture(class_id)) {
+            auto slices = take(decode_texture_slices(db, *t, class_id, job.id, true));
+            require(!slices.empty(), "Texture has no slices");
+            return std::move(slices.front());
+        }
         auto image = take(TextureDecoder::decode(*t, db, job.id));
         if (job.crop)
             return take(SpriteExtractor::crop(image, *job.crop));
@@ -343,6 +448,8 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         ConflictTracker conflicts;
         Stats stats;
         take(dirs.ensure(o.output_dir));
+        const auto cache_hits_before = db.cache_stats().hits.load();
+        const auto cache_misses_before = db.cache_stats().misses.load();
         MemoryBudget budget(o.memory_limit_bytes);
         size_t workers =
             o.threads ? o.threads : std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
@@ -350,23 +457,45 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         // Only the ordered producer acquires budget. Neither worker stage can
         // block on memory owned by an earlier job. The reservation travels with
         // the output.
-        auto write = [&](Job job, Output out) {
+        auto write = [&](Job job, std::vector<Output> outs) {
             job.object.reset();
             job.input.release();
-            auto retained = out.raw ? std::min<uint64_t>(chunk, out.raw->size()) + out.bytes.capacity()
-                                    : out.bytes.capacity();
+            uint64_t retained = 0;
+            for (auto &out : outs) {
+                const uint64_t size =
+                    out.raw ? std::min<uint64_t>(chunk, out.raw->size()) + out.bytes.capacity()
+                            : out.bytes.capacity();
+                retained = std::min<uint64_t>(UINT64_MAX - retained, size) + retained;
+            }
             if (retained < job.charge.size())
                 take(job.charge.shrink(size_t(retained)));
-            io_pool.submit([&, job = std::move(job), out = std::move(out)] {
+            io_pool.submit([&, job = std::move(job), outs = std::move(outs)] {
                 if (o.low_priority)
                     set_current_thread_low_priority();
-                auto result = detail::write_output(job.path, out, o.skip_existing, o.safe_sync);
-                if (!result)
-                    stats.failed(*job.asset, result.error());
-                else if (!*result)
+                uint64_t written = 0;
+                bool failed = false, skipped = false, pass_through = false;
+                for (size_t i = 0; i < outs.size(); ++i) {
+                    auto path = job.slices
+                                    ? job.path /
+                                          ("slice_" + std::to_string(i) + "." + job.fmt)
+                                    : job.path;
+                    auto result =
+                        detail::write_output(path, outs[i], o.skip_existing, o.safe_sync);
+                    if (!result) {
+                        if (!failed)
+                            stats.failed(*job.asset, result.error());
+                        failed = true;
+                    } else if (!*result) {
+                        skipped = true;
+                    } else {
+                        written += outs[i].size();
+                        pass_through = pass_through || outs[i].raw.has_value();
+                    }
+                }
+                if (!failed && written)
+                    stats.success(job, written, pass_through);
+                else if (!failed && skipped)
                     stats.skip();
-                else
-                    stats.success(job, out);
             });
         };
         ThreadPool cpu(workers, workers * 2);
@@ -383,12 +512,29 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
                 take(dirs.ensure(dir));
                 auto name =
                     PathSanitizer::component(a->name.empty() ? std::to_string(a->path_id) : a->name);
-                auto path = conflicts.unique(dir / (name + "." + fmt));
-                if (o.skip_existing && fs::exists(fs::symlink_status(path))) {
-                    stats.skip();
-                    return;
+                const bool slices = slice_texture(a->class_id) &&
+                                    (fmt == "png" || fmt == "bmp" || fmt == "tga");
+                auto path = slices ? conflicts.unique(dir / name)
+                                   : conflicts.unique(dir / (name + "." + fmt));
+                if (o.skip_existing) {
+                    if (slices) {
+                        std::error_code ec;
+                        if (fs::is_directory(path, ec) && !ec) {
+                            const bool empty = fs::is_empty(path, ec);
+                            if (!ec && !empty) {
+                                stats.skip();
+                                return;
+                            }
+                        }
+                    } else if (fs::exists(fs::symlink_status(path))) {
+                        stats.skip();
+                        return;
+                    }
                 }
+                if (slices)
+                    take(dirs.ensure(path));
                 Job job{a, path, fmt, {}, {}, a->asset_id, a->serialized_size, 0, {}, {}};
+                job.slices = slices;
                 pin = take(db.source_file(a->asset_id));
                 auto raw = take(pin->source.slice(a->file_offset, a->serialized_size));
                 Output pass;
@@ -412,7 +558,7 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
                     job.read = pass.raw->size();
                     job.charge = take(budget.acquire(size_t(std::min<uint64_t>(chunk, job.read)) +
                                                      pass.bytes.size() + 256));
-                    write(std::move(job), std::move(pass));
+                    write(std::move(job), std::vector<Output>{std::move(pass)});
                     return;
                 }
                 job.charge = take(budget.acquire(estimate(job, o) - job.input.size()));
@@ -422,8 +568,14 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
                         if (o.low_priority)
                             set_current_thread_low_priority();
                         auto data = encode(db, job, o.preset);
-                        require(data.capacity() <= job.charge.size(), "Output exceeded reservation");
-                        write(std::move(job), Output{std::move(data), {}});
+                        size_t capacity = 0;
+                        for (const auto &out : data) {
+                            require(capacity <= job.charge.size() &&
+                                        out.bytes.capacity() <= job.charge.size() - capacity,
+                                    "Output exceeded reservation");
+                            capacity += out.bytes.capacity();
+                        }
+                        write(std::move(job), std::move(data));
                     });
                     if (!encoded)
                         stats.failed(*asset, encoded.error());
@@ -440,6 +592,10 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         stats.report.peak_budget_bytes = budget.peak_bytes();
         stats.report.elapsed_ms =
             std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        stats.report.block_cache_hits =
+            db.cache_stats().hits.load() - cache_hits_before;
+        stats.report.block_cache_misses =
+            db.cache_stats().misses.load() - cache_misses_before;
         return std::move(stats.report);
     });
 }

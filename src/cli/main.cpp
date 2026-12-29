@@ -18,6 +18,7 @@ constexpr auto usage = R"(AssetStudio Native
   assetstudio --help | --version
   assetstudio export <path> --output <dir> [--type T] [--format F] [--filter regex]
                      [--container C] [--path-id id] [--skip-existing] [--safe-sync]
+                     [--catalog <catalog.json>]
   assetstudio benchmark <path> [--output <dir>]
   Export and benchmark options
       [--export-preset fast|balanced|small] [--threads N] [--io-threads N]
@@ -26,6 +27,7 @@ constexpr auto usage = R"(AssetStudio Native
   assetstudio list <path> [--type <class name or ID>] [--filter <name regex>]
                    [--container <substring>] [--container-regex <regex>]
                    [--path-id <id>] [--limit N] [--offset N] [--json]
+                   [--catalog <catalog.json>]
 )";
 template <class T> T number(std::string_view s) {
     T value{};
@@ -130,7 +132,8 @@ struct TempOutput {
     }
 };
 int export_command(const std::filesystem::path &path, exporter::ExportOptions opts,
-                   const AssetQuery &query, bool benchmark, bool json) {
+                   const AssetQuery &query, bool benchmark, bool json,
+                   const std::filesystem::path &catalog = {}) {
     namespace fs = std::filesystem;
     if (opts.low_priority)
         core::set_process_low_priority();
@@ -163,6 +166,11 @@ int export_command(const std::filesystem::path &path, exporter::ExportOptions op
     auto loaded = db.load(path);
     if (!loaded)
         return error(loaded.error());
+    if (!catalog.empty()) {
+        auto attached = db.attach_addressables_catalog(catalog);
+        if (!attached)
+            return error(attached.error());
+    }
     metrics["load_ms"] = elapsed(load);
     if (benchmark) {
         auto list = Clock::now();
@@ -237,6 +245,7 @@ int main(int argc, char **argv) try {
         return 2;
     }
     std::filesystem::path path = argv[2];
+    std::filesystem::path catalog_path;
     bool json = false;
     AssetQuery query;
     for (int i = 3; i < argc; ++i) {
@@ -291,6 +300,8 @@ int main(int argc, char **argv) try {
             query.container_regex = value;
         else if (option == "--path-id")
             query.path_id = number<int64_t>(value);
+        else if (option == "--catalog")
+            catalog_path = value;
         else if (!exporting && option == "--offset")
             query.offset = number<size_t>(value);
         else if (!exporting && option == "--limit")
@@ -299,7 +310,7 @@ int main(int argc, char **argv) try {
             throw std::invalid_argument("Unknown option " + std::string(option));
     }
     if (exporting)
-        return export_command(path, opts, query, command == "benchmark", json);
+        return export_command(path, opts, query, command == "benchmark", json, catalog_path);
     AssetDatabase database;
     bool first = true;
     auto emit = [&](const Json &j) {
@@ -328,21 +339,40 @@ int main(int argc, char **argv) try {
         auto result = database.load(path);
         if (!result)
             return error(result.error());
+        if (!catalog_path.empty()) {
+            auto attached = database.attach_addressables_catalog(catalog_path);
+            if (!attached)
+                return error(attached.error());
+        }
         auto page = database.query(query);
         if (!page)
             return error(page.error());
+        const bool show_address = !catalog_path.empty();
         if (json)
             std::cout << "[";
         else
-            std::cout << "ID\tPath ID\tType\tName\tContainer\tBytes\tSource\tInternal file\n";
+            std::cout << "ID\tPath ID\tType\tName\tContainer\tBytes\tSource\tInternal file"
+                      << (show_address ? "\tAddress" : "") << "\n";
         for (auto *row : *page) {
-            if (json)
-                emit(*row);
+            const auto *location = show_address ? database.address(*row) : nullptr;
+            if (json) {
+                if (show_address) {
+                    Json value = *row;
+                    value["address"] = location ? location->address : "";
+                    emit(value);
+                } else {
+                    emit(*row);
+                }
+            }
             else
                 std::cout << row->asset_id << '\t' << row->path_id << '\t' << row->class_name << '\t'
                           << clean(row->name) << '\t' << clean(row->container) << '\t'
                           << row->serialized_size << '\t' << clean(row->source_file) << '\t'
-                          << clean(row->internal_file) << "\n";
+                          << clean(row->internal_file)
+                          << (show_address
+                                  ? "\t" + clean(location ? location->address : std::string())
+                                  : std::string())
+                          << "\n";
         }
         if (json)
             std::cout << "]\n";

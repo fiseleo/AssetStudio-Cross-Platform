@@ -2,6 +2,7 @@
 #include "unity/Parse.hpp"
 #include "core/Logging.hpp"
 #include "io/DirectoryScanner.hpp"
+#include <charconv>
 #include <fstream>
 #include <deque>
 #ifdef _WIN32
@@ -290,8 +291,7 @@ VoidResult AssetDatabase::scan(const fs::path &path, Inspector output, const Can
             take(io::DirectoryScanner{}.scan(
                 path,
                 [&](const io::DirEntry &entry) {
-                    std::error_code ec;
-                    if (entry.is_dir || entry.is_symlink || !fs::is_regular_file(entry.path, ec))
+                    if (!entry.is_regular)
                         return;
                     auto ext = entry.path.extension().string();
                     if (resource(ext) || ext == ".md" || ext == ".manifest" ||
@@ -311,6 +311,14 @@ Result<std::vector<const AssetRecord *>> AssetDatabase::query(const AssetQuery &
     return checked([&] {
         checkpoint(cancel);
         Pattern names(q.name_regex), containers(q.container_regex);
+        std::optional<int32_t> numeric_type;
+        if (!q.type.empty()) {
+            int32_t id = 0;
+            auto [end, error] =
+                std::from_chars(q.type.data(), q.type.data() + q.type.size(), id);
+            if (error == std::errc{} && end == q.type.data() + q.type.size())
+                numeric_type = id;
+        }
         std::vector<const AssetRecord *> page;
         auto skip = q.offset;
         for (auto &a : records_) {
@@ -319,10 +327,23 @@ Result<std::vector<const AssetRecord *>> AssetDatabase::query(const AssetQuery &
                 break;
             if (q.path_id && a.path_id != *q.path_id)
                 continue;
-            if (!q.type.empty() && q.type != a.class_name && q.type != std::to_string(a.class_id))
+            if (!q.type.empty() && q.type != a.class_name &&
+                (!numeric_type || a.class_id != *numeric_type))
                 continue;
-            if (!a.container.contains(q.container) || !names.matches(a.name) ||
-                !containers.matches(a.container))
+            const AddressablesCatalog::Location *location = nullptr;
+            auto address_location = [&]() -> const AddressablesCatalog::Location * {
+                if (!catalog_)
+                    return nullptr;
+                if (!location)
+                    location = address(a);
+                return location;
+            };
+            if (!a.container.contains(q.container) &&
+                !(address_location() && address_location()->address.contains(q.container)))
+                continue;
+            if (!names.matches(a.name) ||
+                (!containers.matches(a.container) &&
+                 !(address_location() && containers.matches(address_location()->address))))
                 continue;
             if (skip) {
                 --skip;
@@ -338,14 +359,15 @@ Result<std::shared_ptr<const SerializedFile>> AssetDatabase::source_file(uint64_
         require(id > imported_ && id <= records_.size(), "Missing asset source", ErrorCode::NotFound);
         auto &a = records_[id - 1];
         auto route = std::prev(routes_.upper_bound(id));
-        auto file = last_first_ == route->first ? last_file_.lock() : nullptr;
+        std::shared_ptr<const SerializedFile> file;
+        {
+            std::lock_guard lock(source_mutex_);
+            file = last_first_ == route->first ? last_file_.lock() : nullptr;
+        }
         if (!file) {
-            auto data = take(ResourceFile::open(a.source_file, files_));
-            for (auto index : route->second) {
-                auto bundle = take(BundleReader::open(data, budget_, 8 << 20));
-                data = take(bundle.node(index));
-            }
+            auto data = resolve_source(id, nullptr);
             file = std::make_shared<SerializedFile>(take(SerializedFile::parse(data, a.source_file)));
+            std::lock_guard lock(source_mutex_);
             last_first_ = route->first;
             last_file_ = file;
         }
@@ -362,54 +384,105 @@ Result<AssetDatabase::Object> AssetDatabase::object(uint64_t id) {
     return checked([&]() -> Object {
         require(id && id <= records_.size(), "Unknown asset ID", ErrorCode::NotFound);
         require(id > imported_, "Saved indexes are metadata only", ErrorCode::NotSupported);
-        auto hit = std::ranges::find_if(cache_, [&](auto &item) { return item.first == id; });
-        if (hit != cache_.end()) {
-            cache_.splice(cache_.begin(), cache_, hit);
-            return cache_.front().second;
+        {
+            std::lock_guard lock(cache_mutex_);
+            auto hit = std::ranges::find_if(cache_, [&](auto &item) { return item.first == id; });
+            if (hit != cache_.end()) {
+                cache_.splice(cache_.begin(), cache_, hit);
+                return cache_.front().second;
+            }
         }
         auto &a = records_[id - 1];
         auto file = take(source_file(id));
-        size_t index = id - last_first_;
+        size_t index = id - std::prev(routes_.upper_bound(id))->first;
         auto size = a.serialized_size + uint64_t(file->header.metadata_size);
-        while (!cache_.empty() && (cache_.size() >= 8 || cached_bytes_ + size > (64u << 20))) {
-            auto &old = cache_.back().second->reader;
-            cached_bytes_ -= old.raw().size() + old.file().header.metadata_size;
-            cache_.pop_back();
-        }
         auto reader = take(ObjectReader::open(file, index, pool_));
         auto object = std::make_shared<CoreObject>(take(parse_object(reader)));
-        if (size <= (64u << 20)) {
-            cache_.emplace_front(id, object);
-            cached_bytes_ += size;
+        {
+            std::lock_guard lock(cache_mutex_);
+            auto hit = std::ranges::find_if(cache_, [&](auto &item) { return item.first == id; });
+            if (hit != cache_.end()) {
+                cache_.splice(cache_.begin(), cache_, hit);
+                return cache_.front().second;
+            }
+            while (!cache_.empty() &&
+                   (cache_.size() >= 8 || cached_bytes_ + size > (64u << 20))) {
+                auto &old = cache_.back().second->reader;
+                cached_bytes_ -= old.raw().size() + old.file().header.metadata_size;
+                cache_.pop_back();
+            }
+            if (size <= (64u << 20)) {
+                cache_.emplace_front(id, object);
+                cached_bytes_ += size;
+            }
         }
         return object;
     });
 }
+VoidResult AssetDatabase::attach_addressables_catalog(const fs::path &path) {
+    return checked([&] {
+        catalog_ = std::make_shared<AddressablesCatalog>(take(AddressablesCatalog::load(path)));
+    });
+}
+const AddressablesCatalog::Location *AssetDatabase::address(const AssetRecord &a) const {
+    if (!catalog_)
+        return nullptr;
+    if (auto match = catalog_->find(a.container, a.source_file))
+        return match;
+    return catalog_->find(a.class_id == 142 ? a.source_file : a.name, a.source_file);
+}
+ResourceFile AssetDatabase::resolve_source(uint64_t id, const StreamingInfo *stream) const {
+    const auto &source = records_[id - 1].source_file;
+    const auto &route = std::prev(routes_.upper_bound(id))->second;
+    auto leaf = [](std::string_view name) { return name.substr(name.find_last_of("/\\") + 1); };
+    std::string_view name;
+    if (stream) {
+        name = leaf(stream->path);
+        require(!stream->path.contains(char(0)) && resource(name) && !name.contains(':'),
+                "Invalid resource name");
+    }
+    // Sibling nodes share the same block cache. Keep only the current archive chain.
+    ResourceFile data;
+    if (!route.empty()) {
+        auto &cache = *archives_;
+        std::lock_guard lock(cache.mutex);
+        if (cache.source != source) {
+            cache.readers.clear();
+            cache.source = source;
+        }
+        for (size_t depth = 0; depth < route.size(); ++depth) {
+            if (depth && cache.route[depth - 1] != route[depth - 1])
+                cache.readers.resize(depth);
+            if (depth == cache.readers.size()) {
+                if (!depth)
+                    data = take(ResourceFile::open(source, files_));
+                auto cap = std::min<size_t>(64u << 20, budget_.max_bytes() / 4);
+                auto reader = take(BundleReader::open(data, budget_, cap, cache.stats));
+                cache.readers.push_back(std::make_shared<BundleReader>(std::move(reader)));
+            }
+            cache.route.resize(cache.readers.size());
+            cache.route[depth] = route[depth];
+            auto &bundle = *cache.readers[depth];
+            if (stream)
+                for (size_t i = 0; i < bundle.nodes.size(); ++i)
+                    if (leaf(bundle.nodes[i].path) == name)
+                        return take(stream->resolve(take(bundle.node(i))));
+            data = take(bundle.node(route[depth]));
+        }
+    }
+    if (!stream)
+        return route.empty() ? take(ResourceFile::open(source, files_)) : data;
+    // Never follow directory components supplied by an asset.
+    auto sibling = fs::path(source).parent_path() / fs::path(name);
+    if (name == ".resS")
+        sibling = source + ".resS";
+    require(fs::is_regular_file(fs::symlink_status(sibling)), "Resource not found", ErrorCode::NotFound);
+    return take(stream->resolve(take(ResourceFile::open(sibling, files_))));
+}
 Result<ResourceFile> AssetDatabase::stream(uint64_t id, const StreamingInfo &stream) const {
     return checked([&] {
         require(id > imported_ && id <= records_.size(), "Missing asset source", ErrorCode::NotFound);
-        auto &a = records_[id - 1];
-        auto leaf = [](std::string_view name) { return name.substr(name.find_last_of("/\\") + 1); };
-        require(!stream.path.contains(char(0)), "Invalid resource path");
-        auto name = leaf(stream.path);
-        require(resource(name) && name.find_first_of(":") == name.npos && name.find(char(0)) == name.npos,
-                "Invalid resource name");
-        auto data = take(ResourceFile::open(a.source_file, files_));
-        for (auto index : std::prev(routes_.upper_bound(id))->second) {
-            auto bundle = take(BundleReader::open(data, budget_));
-            for (size_t i = 0; i < bundle.nodes.size(); ++i)
-                if (leaf(bundle.nodes[i].path) == name)
-                    return take(stream.resolve(take(bundle.node(i))));
-            data = take(bundle.node(index));
-        }
-        // Never follow directory components supplied by an asset.
-        fs::path source = a.source_file;
-        auto sibling = source.parent_path() / fs::path(name);
-        if (name == ".resS")
-            sibling = source.string() + ".resS";
-        require(!fs::is_symlink(sibling) && fs::is_regular_file(sibling), "Resource not found",
-                ErrorCode::NotFound);
-        return take(stream.resolve(take(ResourceFile::open(sibling, files_))));
+        return resolve_source(id, &stream);
     });
 }
 VoidResult AssetDatabase::save_index(const fs::path &path) const {
@@ -469,10 +542,17 @@ VoidResult AssetDatabase::load_index(const fs::path &path) {
             return true;
         });
         require(root.is_array() && root.empty(), "Invalid index");
-        cache_.clear();
+        {
+            std::lock_guard lock(cache_mutex_);
+            cache_.clear();
+            cached_bytes_ = 0;
+        }
         routes_.clear();
-        last_file_.reset();
-        cached_bytes_ = 0;
+        {
+            std::lock_guard lock(source_mutex_);
+            last_file_.reset();
+            last_first_ = 0;
+        }
         records_ = std::move(records);
         index_bytes_ = used;
         imported_ = records_.size();

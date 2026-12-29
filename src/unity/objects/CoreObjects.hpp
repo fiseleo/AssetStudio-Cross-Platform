@@ -18,6 +18,8 @@ struct Texture2D : NamedObject {
     int32_t width = 0, height = 0, format = 0, mip_count = 0;
     ByteView image_data;
     StreamingInfo stream;
+    int32_t depth = 1;
+    bool graphics_format = false;
 };
 struct Sprite : NamedObject {
     std::array<float, 4> rect{}, border{};

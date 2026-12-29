@@ -2,6 +2,9 @@
 #include "unity/Parse.hpp"
 #include <list>
 #include <mutex>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace assetstudio::unity {
 using namespace detail;
@@ -14,11 +17,21 @@ constexpr size_t info_limit = 32 << 20;
 Result<ResourceFile> ResourceFile::open(const fs::path &path,
                                         std::shared_ptr<io::TieredFileReader> reader) {
     return checked([&] {
+#ifdef _WIN32
         require(fs::is_regular_file(path), "Expected a regular file", ErrorCode::IoError);
+#else
+        struct stat info{};
+        require(::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0,
+                "Expected a regular file", ErrorCode::IoError);
+#endif
         if (!reader)
             reader = std::make_shared<io::TieredFileReader>();
         if (path.extension() != ".split0") {
+#ifdef _WIN32
             auto size = fs::file_size(path);
+#else
+            auto size = uint64_t(info.st_size);
+#endif
             ResourceFile result(size, [reader, path](uint64_t off, size_t len) {
                 return reader->read_range(path, off, len);
             });
@@ -102,6 +115,7 @@ struct Cache {
     };
     ResourceFile file;
     MemoryBudget budget;
+    std::shared_ptr<BlockCacheStats> stats;
     size_t limit, used = 0;
     std::list<Entry> recent;
     std::mutex mutex;
@@ -120,6 +134,7 @@ struct Cache {
         std::lock_guard lock(mutex);
         auto hit = std::ranges::find(recent, block.offset, &Entry::offset);
         if (hit == recent.end()) {
+            ++stats->misses;
             auto size = block.uncompressed_size;
             while (!recent.empty() &&
                    (recent.size() >= 128 || used > limit - std::min<size_t>(limit, size)))
@@ -136,16 +151,19 @@ struct Cache {
             take(charge.shrink(size));
             recent.push_front({block.offset, std::move(charge), std::move(bytes)});
             used += size;
-        } else
+        } else {
+            ++stats->hits;
             recent.splice(recent.begin(), recent, hit);
+        }
         std::ranges::copy(Bytes(recent.front().data).subspan(start, dest.size()), dest.begin());
         if (used > limit)
             evict();
     }
 };
 ResourceFile storage(ResourceFile file, std::shared_ptr<const std::vector<StorageBlock>> blocks,
-                     uint64_t total, MemoryBudget budget, size_t limit) {
+                     uint64_t total, MemoryBudget budget, size_t limit, const std::shared_ptr<BlockCacheStats> &stats) {
     auto cache = std::make_shared<Cache>(std::move(file), budget, limit);
+    cache->stats = stats;
     return ResourceFile(total, [blocks, cache](uint64_t off, size_t len) {
         return checked([&] {
             ByteBuffer out(len);
@@ -176,8 +194,13 @@ Result<ResourceFile> BundleReader::node(size_t i) const {
     return data_.slice(nodes[i].offset, nodes[i].size);
 }
 Result<BundleReader> BundleReader::open(ResourceFile file, MemoryBudget budget, size_t cache_bytes) {
+    return open(std::move(file), budget, cache_bytes, std::make_shared<BlockCacheStats>());
+}
+Result<BundleReader> BundleReader::open(ResourceFile file, MemoryBudget budget, size_t cache_bytes,
+                                        std::shared_ptr<BlockCacheStats> stats) {
     return checked([&] {
         BundleReader result;
+        result.stats_ = stats ? std::move(stats) : std::make_shared<BlockCacheStats>();
         auto blocks = std::make_shared<std::vector<StorageBlock>>();
         result.blocks_ = blocks;
         auto &nodes = result.nodes;
@@ -228,7 +251,7 @@ Result<BundleReader> BundleReader::open(ResourceFile file, MemoryBudget budget, 
             require(!web || (size <= compression::default_limit && packed <= compression::default_limit),
                     "Oversized web block");
             blocks->push_back({size, packed, uint16_t(web), 0, start});
-            result.data_ = storage(file, blocks, size, budget, cache_bytes);
+            result.data_ = storage(file, blocks, size, budget, cache_bytes, result.stats_);
             auto bytes = take(result.data_.read_range(0, directory));
             Cursor dir(bytes, std::endian::big);
             for (auto n = dir.count(9, 100000); n; --n) {
@@ -295,7 +318,7 @@ Result<BundleReader> BundleReader::open(ResourceFile file, MemoryBudget budget, 
             range(node.offset, node.size, total);
             nodes.push_back(std::move(node));
         }
-        result.data_ = storage(file, blocks, total, budget, cache_bytes);
+        result.data_ = storage(file, blocks, total, budget, cache_bytes, result.stats_);
         return result;
     });
 }

@@ -2,6 +2,8 @@
 #include "unity/objects/CoreObjects.hpp"
 #include "core/ThreadPool.hpp"
 #include <list>
+#include <mutex>
+#include "unity/addressables/AddressablesCatalog.hpp"
 
 namespace assetstudio::unity {
 struct AssetRecord {
@@ -24,6 +26,18 @@ struct AssetQuery {
 };
 class AssetDatabase {
     using Object = std::shared_ptr<const CoreObject>;
+    std::shared_ptr<const AddressablesCatalog> catalog_;
+    struct Archives {
+        std::mutex mutex;
+        std::string source;
+        std::vector<size_t> route;
+        std::vector<std::shared_ptr<const BundleReader>> readers;
+        std::shared_ptr<BlockCacheStats> stats = std::make_shared<BlockCacheStats>();
+    };
+    std::shared_ptr<Archives> archives_ = std::make_shared<Archives>();
+    ResourceFile resolve_source(uint64_t id, const StreamingInfo *stream) const;
+    mutable std::mutex source_mutex_;
+    mutable std::mutex cache_mutex_;
     std::vector<AssetRecord> records_;
     // First asset ID of each serialized file -> directory indices from outermost archive.
     std::map<uint64_t, std::vector<size_t>> routes_;
@@ -43,6 +57,9 @@ class AssetDatabase {
     using Inspector = std::function<void(const nlohmann::json &)>;
     core::VoidResult inspect(const std::filesystem::path &, const Inspector &,
                              const core::CancellationToken *cancel = nullptr);
+    const BlockCacheStats &cache_stats() const { return *archives_->stats; }
+    core::VoidResult attach_addressables_catalog(const std::filesystem::path &);
+    const AddressablesCatalog::Location *address(const AssetRecord &) const;
     const auto &records() const { return records_; }
     core::Result<std::vector<const AssetRecord *>>
     query(const AssetQuery &query = {}, const core::CancellationToken *cancel = nullptr) const;

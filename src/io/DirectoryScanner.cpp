@@ -46,6 +46,7 @@ VoidResult DirectoryScanner::scan(const fs::path& root, const Callback& callback
             if (name != L"." && name != L"..") {
                 DirEntry entry{directory / name, (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
                                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0, {}};
+                entry.is_regular = !entry.is_dir && !entry.is_symlink;
                 if (!entry.is_dir)
                     entry.file_size_hint = (std::uintmax_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
                 callback(entry);
@@ -86,6 +87,7 @@ VoidResult DirectoryScanner::scan(const fs::path& root, const Callback& callback
             bool unknown = true;
 #ifdef DT_UNKNOWN
             unknown = item->d_type == DT_UNKNOWN;
+            entry.is_regular = item->d_type == DT_REG;
             entry.is_dir = item->d_type == DT_DIR;
             entry.is_symlink = item->d_type == DT_LNK;
 #endif
@@ -97,10 +99,14 @@ VoidResult DirectoryScanner::scan(const fs::path& root, const Callback& callback
                 }
                 entry.is_symlink = S_ISLNK(info.st_mode);
                 entry.is_dir = S_ISDIR(info.st_mode);
-                if (S_ISREG(info.st_mode)) entry.file_size_hint = static_cast<std::uintmax_t>(info.st_size);
+                entry.is_regular = S_ISREG(info.st_mode);
+                if (entry.is_regular) entry.file_size_hint = static_cast<std::uintmax_t>(info.st_size);
             }
             if (entry.is_symlink && follow_) {
-                if (stat(entry.path.c_str(), &info) == 0) entry.is_dir = S_ISDIR(info.st_mode);
+                if (stat(entry.path.c_str(), &info) == 0) {
+                    entry.is_dir = S_ISDIR(info.st_mode);
+                    entry.is_regular = S_ISREG(info.st_mode);
+                }
                 else if (errno != ENOENT && errno != ELOOP) {
                     auto code = errno;
                     return detail::io_error(code, entry.path.string());

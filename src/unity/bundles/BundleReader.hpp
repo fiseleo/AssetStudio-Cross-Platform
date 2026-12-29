@@ -3,6 +3,7 @@
 #include "io/TieredFileReader.hpp"
 #include "compression/Compression.hpp"
 #include <functional>
+#include <atomic>
 
 namespace assetstudio::unity {
 // Copyable range handle. Subranges retain the backing file or archive cache.
@@ -41,7 +42,11 @@ struct DirectoryNode {
     uint32_t flags = 0;
     std::string path;
 };
+struct BlockCacheStats {
+    std::atomic<uint64_t> hits{0}, misses{0};
+};
 class BundleReader {
+    std::shared_ptr<BlockCacheStats> stats_;
     BundleReader() = default;
     ResourceFile data_;
     std::shared_ptr<const std::vector<StorageBlock>> blocks_;
@@ -53,6 +58,9 @@ class BundleReader {
                                            core::MemoryBudget budget = core::MemoryBudget::global(),
                                            size_t cache_bytes = 64 << 20);
     static core::Result<BundleReader> open(const std::filesystem::path &);
+    static core::Result<BundleReader> open(ResourceFile, core::MemoryBudget, size_t cache_bytes,
+                                           std::shared_ptr<BlockCacheStats>);
+    const BlockCacheStats &cache_stats() const { return *stats_; }
     const std::vector<StorageBlock> &blocks() const { return *blocks_; }
     core::Result<ResourceFile> node(size_t index) const;
     core::Result<io::ByteBuffer> read_range(uint64_t offset, size_t length) const {

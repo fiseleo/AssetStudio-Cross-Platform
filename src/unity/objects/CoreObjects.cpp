@@ -54,7 +54,7 @@ struct Layout : Cursor {
         }
         return b;
     }
-    Texture2D texture(bool header_only = false) {
+    Texture2D texture_base() {
         Texture2D t;
         t.name = aligned();
         if (v.at_least(2017, 3)) {
@@ -64,6 +64,59 @@ struct Layout : Cursor {
                 skip(1);
             align();
         }
+        return t;
+    }
+    Texture2D slices(bool volume, const TypeTree *tree) {
+        auto t = texture_base();
+        auto has = [&](std::string_view name, bool fallback) {
+            if (!tree || tree->nodes.empty())
+                return fallback;
+            return std::ranges::any_of(tree->nodes, [&](auto &node) {
+                return node.level == 1 && node.name == name;
+            });
+        };
+        t.graphics_format = v.at_least(2019);
+        if (t.graphics_format) {
+            skip(4);
+            t.format = i32();
+        }
+        t.width = i32();
+        t.height = i32();
+        t.depth = i32();
+        if (!t.graphics_format)
+            t.format = i32();
+        if (v.at_least(5, 2))
+            t.mip_count = i32();
+        else {
+            t.mip_count = boolean() ? std::bit_width(unsigned(std::max({t.width, t.height, t.depth}))) : 1;
+            align();
+        }
+        if (!volume && has("m_MipsStripped", v.at_least(2023, 2)))
+            skip(4);
+        skip(4); // m_DataSize
+        skip(v.at_least(2017) ? 24 : 16);
+        if ((!volume && !t.graphics_format) || has("m_UsageMode", v.at_least(2020, 2)))
+            skip(4);
+        if (!volume || v.at_least(5, 4)) {
+            skip(1);
+            if (!volume && has("m_IgnoreMipmapLimit", v.at_least(2023, 2))) {
+                skip(1);
+                align();
+                aligned();
+            }
+            align();
+        }
+        t.image_data = bytes(u32());
+        align();
+        if (v.at_least(5, 6) && (t.image_data.empty() || r.remaining())) {
+            t.stream = stream();
+            if (!t.stream.path.empty())
+                t.image_data = {};
+        }
+        return t;
+    }
+    Texture2D texture(bool header_only = false) {
+        auto t = texture_base();
         t.width = i32();
         t.height = i32();
         skip(4);
@@ -378,8 +431,19 @@ Result<CoreObject> parse_object(ObjectReader reader) {
             case ClassIDType::AssetBundle:
                 value = in.bundle();
                 break;
+            case ClassIDType::Texture3D:
+            case ClassIDType::Texture2DArray:
+                value = in.slices(id == ClassIDType::Texture3D, tree);
+                break;
+            case ClassIDType::Cubemap:
             case ClassIDType::Texture2D:
                 value = in.texture();
+                if (id == ClassIDType::Cubemap) {
+                    auto &cube = std::get<Texture2D>(value);
+                    cube.depth = 6;
+                    if (!f.version.at_least(5, 2))
+                        cube.mip_count = cube.mip_count ? std::bit_width(unsigned(cube.width)) : 1;
+                }
                 break;
             case ClassIDType::Sprite:
                 value = in.sprite();
