@@ -1,6 +1,32 @@
 # AssetStudio Native — Progress Log
 
-> **Last updated**: 2026-12-30 (continuous overnight run complete, branch `native-rewrite`)
+> **Last updated**: 2026-12-30 (Phase 7.5 complete, branch `native-rewrite`)
+
+## Phase 7.5 Acceptance Summary
+
+- **Date / branch**: 2026-12-30, branch `native-rewrite` (`main` untouched, `testdata/` untracked, `testdata/local/` and `build*/` gitignored).
+- **Tests**: **210 CTest entries** (Debug ASan/UBSan + Release); **233 individual GTest cases** across 10 suites:
+  - `core` 34 + `io` 35 = **69**
+  - `unity` **47**
+  - `processing` 38 (+6 BC6H, +6 Shader) + `exporter` 12 = **50**
+  - `gui_core` 18 + `gui_qt` 16 (+3 Vulkan PreviewWidget, `QT_QPA_PLATFORM=offscreen`) = **34**
+  - `renderer_core` 12 + `vulkan_offscreen` 9 = **21**
+  - `parity` **12**
+- **TSan** (`./scripts/verify.sh --tsan`): **208/208** pure-C++ CTest entries passed (0 failed, 4.29 s; excludes `gui_qt_tests` & `vulkan_offscreen_tests` due to uninstrumented system Qt6/Mesa libraries) + real TSan export on `testdata/AssetBundles`: **887 exported, 0 skipped, 0 failed** (58,592,074 B in 9,166.76 ms), **0 data races**. Verify result: **PASS (Debug ASan/UBSan, CTest, Release, TSan CTest, TSan export)**.
+- **Benchmark highlights** (fresh Release run; full tables + same-host C# comparison in [BENCHMARKS.md](BENCHMARKS.md)):
+  - Cold start: **2.65 ms** median (min 2.18, max 4.05)
+  - 10,000 small-file scan/index: **409.34 ms** (**24,429.6 files/sec**, **12.9 MiB** Peak RSS)
+  - `testdata/AssetBundles` load: **650.24 ms**, **887** objects, **21.4 MiB** RSS; export: **887 exported / 0 failed** across all 8 scenarios, `--memory-limit 64M` cuts Peak RSS from **339.6 MiB → 172.8 MiB** (**−49%**)
+  - `testdata/PlayerWithTypeTreesV26` load: **10.73 ms**, **503** objects, **13.0 MiB** RSS
+  - `testdata/local` load: **250.13 ms**, **39,691** objects, **66.7 MiB** RSS
+  - Same-host vs C# `ref-linux-port`: cold start **2.96 ms** vs **217.37 ms** (~73× faster, **15.2 MiB** vs **47.4 MiB** RSS); `testdata/AssetBundles` **1,554.96 ms / 887 exported / 0 failed** vs **3,660.00 ms / 33 files on disk**; `testdata/local` **902.95 ms / 39,691 exported / 0 failed** vs **1,454.20 ms / 789 files on disk** (scope differences noted in `BENCHMARKS.md`)
+- **Phase 7.5 completed items & commits**:
+  - `f4491e9` — BC6H UF16/SF16 decoding (all 14 modes, `decode_hdr()`, tone-mapped sRGB RGBA8, 147,456 random blocks matched Mesa) + 6 synthetic tests; `testdata/AssetBundles` now **887/887 (0 failed)**.
+  - `4012016` — `VulkanOffscreenRenderer` integrated into Qt 6 `PreviewWidget` & `MainWindow::inspect` (orbit/pan/zoom/reset, Lit/Wireframe/Normals/UV, animation scrub, graceful 2D/software-wireframe fallback) + 3 offscreen lavapipe integration tests (Khronos Validation + Synchronization Validation = 0 errors) + verified preview screenshot at `build-release/preview_check.png` (382x382 RGBA PNG, gitignored, non-black).
+  - `5f1a357` — Real shader decompilation via host `libvkd3d-shader 1.2` (DXBC -> SPIR-V) and `spirv-cross-c-shared 0.67.0` (SPIR-V -> GLSL) with CMake `ASSETSTUDIO_ENABLE_SHADER_DECOMPILE` (`AUTO`/`ON`/`OFF`) isolation (verified `OFF` Release build passes), 6 shader unit tests (incl. minimal valid SM4 `ps_4_0` DXBC & unaligned SPIR-V), plus `--tsan` mode in `scripts/verify.sh`.
+  - Final docs commit: *(this commit)*.
+
+---
 
 ## Morning Acceptance Summary
 
@@ -24,7 +50,7 @@ All **8 phases (Phase 0 → Phase 7)** of the C++23 AssetStudio Native rewrite a
 
 ### Optional Host Tools / Packages Status
 
-On final probe, **Qt 6.10.2**, **`liburing`**, **`glslangValidator`**, **`spirv-as`**, and **`VkLayer_khronos_validation.json`** are **already installed** on this host. Only optional convenience packages are absent:
+On final probe, **Qt 6.10.2**, **`liburing`**, **`glslangValidator`**, **`spirv-as`**, **`VkLayer_khronos_validation.json`**, **`libvkd3d-shader 1.2`**, **`spirv-cross-c-shared 0.67.0`**, and **`.NET SDK 8.0.424`** (`~/.dotnet/dotnet`) are **already installed** on this host. Only optional convenience packages are absent:
 
 ```bash
 # Optional: glslc shader compiler (CMake already falls back to embedded verified SPIR-V 1.0)
@@ -35,12 +61,10 @@ sudo apt install -y glslc
 sudo apt install -y libvulkan-dev
 ```
 
-### Recommended First Steps Tomorrow
+### Remaining Follow-Ups
 
-1. Add **BC6H** decoding in `src/texture/blocks/` to turn the 8 isolated BC6H cubemap failures in `testdata/AssetBundles` into 887/887 exported.
-2. Wire `VulkanOffscreenRenderer` into `src/gui/qt/PreviewWidget.cpp` for live 3D preview inside `assetstudio-gui` and test interactively on your desktop/GPU.
-3. Run a side-by-side benchmark against the C# `linux-port` binary on the same machine and append the comparison to `BENCHMARKS.md`.
-4. Trigger `.github/workflows/ci.yml` on GitHub to validate Windows MSVC and macOS arm64/MoltenVK builds and packages.
+1. Trigger `.github/workflows/ci.yml` on GitHub to validate Windows MSVC and macOS arm64/MoltenVK builds and packages.
+2. Optional: validate the live 3D preview interactively on a desktop/GPU (offscreen lavapipe path already verified here).
 
 ---
 
@@ -56,6 +80,10 @@ sudo apt install -y libvulkan-dev
 | Phase 5 | Vulkan Headless Offscreen Renderer & lavapipe tests | Done | `e437db7`, `30bea37` | Dynamic `dlopen` Vulkan + SPIR-V 1.0 + Khronos Validation & sync val 0 errors on lavapipe; 21/21 GTest/lavapipe tests |
 | Phase 6 | Feature Parity, Optimization & Benchmarks | Done | Phase 6 commit | Cubemap cross, Texture2DArray/3D slices, Addressables `catalog.json`/binary, same-bundle block-cache reuse, single-stat IO, 12/12 parity tests, real `BENCHMARKS.md` |
 | Phase 7 | Packaging, 3-OS CI, Licenses & Final Docs | Done | `a5564ff` + Phase 7 commit | `packaging/{linux,windows,macos}/*`, `.github/workflows/ci.yml`, `CPack`, `USER_GUIDE.md`, `UPSTREAM_CHANGES.md`, `THIRD_PARTY_LICENSES.md`, `README.md`, Morning Acceptance Summary |
+| Phase 7.5 | BC6H UF16/SF16 decoding & HDR tone-mapping | Done | `f4491e9` | All 14 modes, `decode_hdr()`, 147,456 random blocks matched Mesa, 6 synthetic tests; `AssetBundles` **887/887 (0 failed)** |
+| Phase 7.5 | Qt 6 Vulkan 3D preview integration | Done | `4012016` | `VulkanOffscreenRenderer` in `PreviewWidget` & `MainWindow::inspect`, 3 offscreen lavapipe tests, 0 validation errors; `preview_check.png` verified |
+| Phase 7.5 | Real shader decompilation & TSan verify mode | Done | `5f1a357` | Host `libvkd3d-shader 1.2` + `spirv-cross-c-shared 0.67.0`, CMake `AUTO`/`ON`/`OFF` isolation, 6 shader tests, `--tsan` mode |
+| Phase 7.5 | Final docs & same-host benchmark comparison | Done | *(this commit)* | Refreshed `BENCHMARKS.md` + C# `ref-linux-port` same-host comparison, `PROGRESS.md` Phase 7.5 summary |
 
 ## Decisions & Worker Fallback Log
 
