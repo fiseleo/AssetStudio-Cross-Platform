@@ -9,6 +9,7 @@
 #include "exporter/ExportOptions.hpp"
 #include "io/Endian.hpp"
 #include "mesh/MeshDecoder.hpp"
+#include "mesh/FbxExporter.hpp"
 #include "mesh/MeshExporter.hpp"
 #include "shader/ShaderDecompiler.hpp"
 #include "shader/ShaderInspector.hpp"
@@ -1652,6 +1653,143 @@ TEST(MeshExporterTest, ExportsGlbWithJsonAndBinChunks) {
     auto error = mesh::MeshExporter::obj(invalid);
     ASSERT_FALSE(error);
     EXPECT_EQ(error.error().code, ErrorCode::CorruptData);
+}
+
+TEST(FbxExporterTest, QuatToEulerMatchesRotationMatrix) {
+    auto mat_from_quat = [](std::array<double, 4> q) {
+        double x = q[0], y = q[1], z = q[2], w = q[3];
+        double n = std::sqrt(x * x + y * y + z * z + w * w);
+        x /= n; y /= n; z /= n; w /= n;
+        return std::array<double, 16>{
+            1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),     0,
+            2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),     0,
+            2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y), 0,
+            0,                       0,                       0,                       1};
+    };
+    const std::vector<std::array<double, 4>> quats{
+        {0.0, 0.0, 0.0, 1.0},
+        {0.3, -0.4, 0.5, 0.7071},
+        {0.0, std::sqrt(0.5), 0.0, std::sqrt(0.5)},   // +90 deg Y gimbal lock
+        {0.0, -std::sqrt(0.5), 0.0, std::sqrt(0.5)},  // -90 deg Y gimbal lock
+        {-0.25, 0.6, -0.1, 0.75},
+    };
+    for (const auto& q : quats) {
+        const auto euler = mesh::FbxExporter::quat_to_euler_xyz_deg(q);
+        const auto m_e = mesh::FbxExporter::trs_to_matrix({0, 0, 0}, euler, {1, 1, 1});
+        const auto m_q = mat_from_quat(q);
+        for (size_t i = 0; i < 16; ++i)
+            EXPECT_NEAR(m_e[i], m_q[i], 1e-5) << "index " << i;
+    }
+}
+
+TEST(FbxExporterTest, ExportsValidBinaryFbxWithSkeletonSkinAndMorphs) {
+    mesh::FbxScene scene;
+    scene.name = "RiggedTest";
+
+    mesh::FbxNode root;
+    root.name = "Root";
+    root.parent = -1;
+    scene.nodes.push_back(root);
+
+    mesh::FbxNode pelvis;
+    pelvis.name = "Bip001 Pelvis";
+    pelvis.parent = 0;
+    pelvis.is_bone = true;
+    pelvis.translation = {0.0, 1.0, 0.0};
+    scene.nodes.push_back(pelvis);
+
+    mesh::FbxNode spine;
+    spine.name = "Bip001 Spine";
+    spine.parent = 1;
+    spine.is_bone = true;
+    spine.translation = {0.0, 0.5, 0.0};
+    scene.nodes.push_back(spine);
+
+    mesh::FbxNode mesh_node;
+    mesh_node.name = "BodyMesh";
+    mesh_node.parent = 0;
+    scene.nodes.push_back(mesh_node);
+
+    mesh::FbxMeshBinding binding;
+    binding.node_index = 3;
+    binding.bone_nodes = {1, 2};
+    binding.materials = {"BodyMat", "TrimMat"};
+    binding.mesh = make_export_mesh();
+    // Ensure 2 bones match make_export_mesh bind_poses count
+    binding.mesh.bind_poses = {
+        {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1.0f, 0, 1},
+        {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1.5f, 0, 1},
+    };
+    binding.mesh.joints = {{0, 0, 0, 0}, {0, 1, 0, 0}, {1, 0, 0, 0}};
+    binding.mesh.weights = {{1, 0, 0, 0}, {0.5f, 0.5f, 0, 0}, {1, 0, 0, 0}};
+    binding.mesh.primitives.push_back(mesh::Primitive{{0, 1, 2}, 4, "TrimMat", ""});
+    scene.meshes.push_back(std::move(binding));
+
+    auto fbx = mesh::FbxExporter::export_scene(scene);
+    ASSERT_TRUE(fbx) << fbx.error().message;
+    ASSERT_GT(fbx->size(), 200u);
+
+    constexpr char kMagic[23] = {'K', 'a', 'y', 'd', 'a', 'r', 'a', ' ', 'F', 'B', 'X', ' ',
+                                 'B', 'i', 'n', 'a', 'r', 'y', ' ', ' ', 0x00, 0x1a, 0x00};
+    ASSERT_EQ(std::memcmp(fbx->data(), kMagic, 23), 0);
+    ASSERT_EQ(io::read_le<uint32_t>(fbx->data() + 23), 7400u);
+
+    // Parse binary FBX node tree strictly to EOF null record.
+    bool saw_global = false, saw_defs = false, saw_objs = false, saw_conns = false;
+    int models = 0, limb_attrs = 0, deformers = 0, poses = 0, geoms = 0, mats = 0;
+    auto parse_nodes = [&](auto&& self, size_t offset, size_t limit, int depth) -> size_t {
+        while (offset + 13 <= limit) {
+            const uint32_t end_off = io::read_le<uint32_t>(fbx->data() + offset);
+            const uint32_t num_props = io::read_le<uint32_t>(fbx->data() + offset + 4);
+            const uint32_t prop_len = io::read_le<uint32_t>(fbx->data() + offset + 8);
+            const uint8_t name_len = (*fbx)[offset + 12];
+            if (end_off == 0 && num_props == 0 && prop_len == 0 && name_len == 0)
+                return offset + 13;
+            const size_t header_end = offset + 13 + name_len;
+            if (header_end + prop_len > end_off || end_off > limit) {
+                ADD_FAILURE() << "Invalid FBX node bounds";
+                return limit;
+            }
+            const std::string name(reinterpret_cast<const char*>(fbx->data() + offset + 13), name_len);
+            if (depth == 0) {
+                if (name == "GlobalSettings") saw_global = true;
+                else if (name == "Definitions") saw_defs = true;
+                else if (name == "Objects") saw_objs = true;
+                else if (name == "Connections") saw_conns = true;
+            } else if (depth == 1) {
+                if (name == "Model") ++models;
+                else if (name == "NodeAttribute") ++limb_attrs;
+                else if (name == "Deformer") ++deformers;
+                else if (name == "Pose") ++poses;
+                else if (name == "Geometry") ++geoms;
+                else if (name == "Material") ++mats;
+            }
+            if (header_end + prop_len < end_off) {
+                const size_t child_end = self(self, header_end + prop_len, end_off, depth + 1);
+                EXPECT_EQ(child_end, end_off) << "Node " << name << " child block mismatch";
+            }
+            offset = end_off;
+        }
+        ADD_FAILURE() << "Missing null record terminator at depth " << depth;
+        return offset;
+    };
+    const size_t top_end = parse_nodes(parse_nodes, 27, fbx->size(), 0);
+    EXPECT_LT(top_end, fbx->size());
+    EXPECT_TRUE(saw_global);
+    EXPECT_TRUE(saw_defs);
+    EXPECT_TRUE(saw_objs);
+    EXPECT_TRUE(saw_conns);
+    EXPECT_EQ(models, 4);      // Root, Pelvis, Spine, BodyMesh
+    EXPECT_EQ(limb_attrs, 2);  // Pelvis, Spine
+    EXPECT_EQ(poses, 1);       // BindPose
+    EXPECT_EQ(mats, 2);        // BodyMat, TrimMat
+    EXPECT_GE(deformers, 4);   // Skin + 2 Clusters + BlendShape + channels
+    EXPECT_GE(geoms, 2);       // Mesh + Shape(s)
+
+    // Verify footer magic
+    constexpr uint8_t kFooterMagic[16] = {0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e,
+                                          0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b};
+    ASSERT_EQ(std::memcmp(fbx->data() + fbx->size() - 16, kFooterMagic, 16), 0);
 }
 
 // ===========================================================================

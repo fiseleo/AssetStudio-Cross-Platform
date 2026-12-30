@@ -27,6 +27,7 @@
   "filter.clear": "Clear",
   "export.output_directory": "Output Directory",
   "export.preset": "Preset",
+  "export.format": "Format",
   "export.preset.fast": "Fast",
   "export.preset.balanced": "Balanced",
   "export.preset.small": "Small",

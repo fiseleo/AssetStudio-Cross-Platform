@@ -2,6 +2,8 @@
 #include "PathSanitizer.hpp"
 #include "Output.hpp"
 #include "audio/AudioDecoder.hpp"
+#include "ModelBuilder.hpp"
+#include "mesh/FbxExporter.hpp"
 #include "mesh/MeshExporter.hpp"
 #include "texture/SpriteExtractor.hpp"
 #include "texture/ImageEncoder.hpp"
@@ -54,7 +56,8 @@ std::string format(const AssetRecord &a, const ExportOptions &o) {
                   a.class_id == 117 || a.class_id == 187) &&
                  (f == "png" || f == "bmp" || f == "tga")) ||
                 (a.class_id == 28 && f == "dds") ||
-                (a.class_id == 43 && (f == "glb" || f == "gltf" || f == "obj")) ||
+                (a.class_id == 43 && (f == "glb" || f == "gltf" || f == "obj" || f == "fbx")) ||
+                ((a.class_id == 1 || a.class_id == 95 || a.class_id == 137) && f == "fbx") ||
                 (a.class_id == 83 &&
                  (f == "fsb" || f == "wav" || f == "ogg" || f == "mp3" || f == "fadpcm")) ||
                 (a.class_id == 329 && (f == "mp4" || f == "video")),
@@ -184,6 +187,7 @@ struct Job {
     size_t workspace = 0;
     MemoryReservation charge, input;
     bool slices = false;
+    std::shared_ptr<mesh::FbxScene> fbx_scene;
 };
 void sprite(AssetDatabase &db, Job &j) {
     auto &s = std::get<Sprite>(j.object->value);
@@ -269,6 +273,22 @@ void sprite(AssetDatabase &db, Job &j) {
     j.read += j.object->reader.raw().size();
 }
 size_t estimate(Job &j, const ExportOptions &o) {
+    if (j.fmt == "fbx" && j.fbx_scene) {
+        uint64_t n = 1u << 20;
+        for (const auto &b : j.fbx_scene->meshes) {
+            const auto &m = b.mesh;
+            uint64_t tris = 0;
+            for (const auto &p : m.primitives)
+                tris += p.indices.size();
+            n += uint64_t(m.positions.size()) * 768 + tris * 32 +
+                 uint64_t(m.bind_poses.size()) * 2048;
+        }
+        n += uint64_t(j.fbx_scene->nodes.size()) * 1024;
+        require(j.read <= o.memory_limit_bytes && n <= o.memory_limit_bytes - j.read,
+                "Asset exceeds memory limit", ErrorCode::LimitExceeded);
+        j.workspace = size_t(n);
+        return size_t(n + j.read);
+    }
     auto &value = j.object->value;
     uint64_t n = 0;
     if (j.fmt == "json" && !std::holds_alternative<Shader>(value))
@@ -327,8 +347,10 @@ Buffer bytes(const std::string &s) {
     return {s.begin(), s.end()};
 }
 std::vector<Output> encode(const AssetDatabase &db, const Job &j, ExportPreset preset) {
-    auto &o = *j.object;
     auto &f = j.fmt;
+    if (f == "fbx" && j.fbx_scene)
+        return {{take(mesh::FbxExporter::export_scene(*j.fbx_scene)), {}}};
+    auto &o = *j.object;
     if (std::holds_alternative<Shader>(o.value))
         return {{bytes(take(shader::ShaderInspector::dump(o, f == "json", j.workspace / 8))), {}}};
     if (f == "json") {
@@ -370,6 +392,8 @@ std::vector<Output> encode(const AssetDatabase &db, const Job &j, ExportPreset p
         auto d = take(mesh::MeshDecoder::decode(o, data, j.workspace / 3));
         if (f == "glb")
             return {{take(mesh::MeshExporter::glb(d)), {}}};
+        if (f == "fbx")
+            return {{take(mesh::MeshExporter::fbx(d)), {}}};
         return {{bytes(take(f == "obj" ? mesh::MeshExporter::obj(d) : mesh::MeshExporter::gltf(d))),
                  {}}};
     }
@@ -423,7 +447,7 @@ struct Stats {
 } // namespace
 Result<DecodedImage> PipelineExporter::preview(AssetDatabase &db, const AssetRecord &a) {
     return checked([&] {
-        Job job{&a, {}, {}, take(db.object(a.asset_id)), {}, a.asset_id, a.serialized_size, 0, {}, {}};
+        Job job{&a, {}, {}, take(db.object(a.asset_id)), {}, a.asset_id, a.serialized_size, 0, {}, {}, {}, {}};
         if (a.class_id == 213)
             sprite(db, job);
         auto t = std::get_if<Texture2D>(&job.object->value);
@@ -480,6 +504,7 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
         // the output.
         auto write = [&](Job job, std::vector<Output> outs) {
             job.object.reset();
+            job.fbx_scene.reset();
             job.input.release();
             uint64_t retained = 0;
             for (auto &out : outs) {
@@ -533,6 +558,9 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
             }
             return reservation;
         };
+        std::shared_ptr<ModelIndex> model_index;
+        if (o.format == "fbx")
+            model_index = std::make_shared<ModelIndex>(db);
         std::shared_ptr<const SerializedFile> pin;
         size_t scheduled = 0;
         for (auto *a : tasks) {
@@ -544,8 +572,11 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
                 auto fmt = format(*a, o);
                 auto dir = o.output_dir / PathSanitizer::utf8_path(PathSanitizer::component(a->class_name));
                 take(dirs.ensure(dir));
-                auto name =
-                    PathSanitizer::component(a->name.empty() ? std::to_string(a->path_id) : a->name);
+                const std::string raw_name =
+                    (fmt == "fbx" && model_index)
+                        ? model_index->display_name(*a)
+                        : (a->name.empty() ? std::to_string(a->path_id) : a->name);
+                auto name = PathSanitizer::component(raw_name);
                 const bool slices = slice_texture(a->class_id) &&
                                     (fmt == "png" || fmt == "bmp" || fmt == "tga");
                 auto path = slices ? conflicts.unique(dir / PathSanitizer::utf8_path(name))
@@ -567,7 +598,7 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
                 }
                 if (slices)
                     take(dirs.ensure(path));
-                Job job{a, path, fmt, {}, {}, a->asset_id, a->serialized_size, 0, {}, {}};
+                Job job{a, path, fmt, {}, {}, a->asset_id, a->serialized_size, 0, {}, {}, {}, {}};
                 job.slices = slices;
                 pin = take(db.source_file(a->asset_id));
                 auto raw = take(pin->source.slice(a->file_offset, a->serialized_size));
@@ -582,6 +613,12 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
                 } else if (fmt == "dds" || fmt == "fsb") {
                     auto scratch = take(reserve(std::min<size_t>(chunk, a->serialized_size)));
                     pass = media(db, *a, *pin, raw);
+                } else if (fmt == "fbx" && model_index &&
+                           (a->class_id == 1 || a->class_id == 43 || a->class_id == 95 ||
+                            a->class_id == 137)) {
+                    job.input = take(reserve(a->serialized_size));
+                    auto scene = take(ModelBuilder::build(*model_index, *a));
+                    job.fbx_scene = std::make_shared<mesh::FbxScene>(std::move(scene));
                 } else {
                     job.input = take(reserve(a->serialized_size));
                     job.object = take(db.object(job.id));

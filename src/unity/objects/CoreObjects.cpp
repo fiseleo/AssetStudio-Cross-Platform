@@ -484,6 +484,12 @@ Mesh tree_mesh(Layout &in, const TypeTree &tree) {
             m.blend_shapes = field.data;
         else if (field.name == "m_BindPose" && field.level == 1)
             m.bind_poses = field.data;
+        else if (field.name == "m_BoneNameHashes" && field.level == 1) {
+            const uint32_t n = r.count(4, 16384);
+            m.bone_name_hashes.reserve(n);
+            for (uint32_t i = 0; i < n; ++i)
+                m.bone_name_hashes.push_back(r.u32());
+        }
         else if (field.name == "m_Skin" && field.level == 1)
             m.skin = field.data;
         else if (field.name == "m_IndexFormat" && field.level == 1)

@@ -59,6 +59,7 @@ struct Mesh : NamedObject {
     StreamingInfo stream;
     CompressedMesh compressed_mesh;
     ByteView sub_meshes, channels, blend_shapes, bind_poses, skin;
+    std::vector<uint32_t> bone_name_hashes;
 };
 using ShaderTable = std::vector<std::vector<uint32_t>>;
 struct ShaderSubProgram {

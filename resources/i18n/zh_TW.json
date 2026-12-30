@@ -27,6 +27,7 @@
   "filter.clear": "清除",
   "export.output_directory": "輸出目錄",
   "export.preset": "預設",
+  "export.format": "匯出格式",
   "export.preset.fast": "快速",
   "export.preset.balanced": "平衡",
   "export.preset.small": "精簡",

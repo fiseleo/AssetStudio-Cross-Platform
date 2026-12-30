@@ -1,4 +1,5 @@
 #include "MeshExporter.hpp"
+#include "FbxExporter.hpp"
 #include "unity/Parse.hpp"
 #include <sstream>
 #include <iomanip>
@@ -290,5 +291,8 @@ Result<Buffer> MeshExporter::glb(const DecodedMesh &m) {
         std::memcpy(p + 8, doc.bin.data(), doc.bin.size());
         return b;
     });
+}
+Result<Buffer> MeshExporter::fbx(const DecodedMesh &m) {
+    return FbxExporter::export_mesh(m);
 }
 } // namespace assetstudio::mesh

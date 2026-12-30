@@ -27,6 +27,7 @@
   "filter.clear": "クリア",
   "export.output_directory": "出力ディレクトリ",
   "export.preset": "プリセット",
+  "export.format": "出力形式",
   "export.preset.fast": "高速",
   "export.preset.balanced": "バランス",
   "export.preset.small": "省サイズ",

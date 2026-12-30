@@ -31,6 +31,17 @@ ExportDialog::ExportDialog(const Localization &l, AppSettings s, size_t selectio
     preset->setCurrentIndex(int(s.preset));
     fitComboBoxWidth(preset, 160, 280);
     form->addRow(qtext(l, "export.preset"), preset);
+    auto formatBox = new QComboBox;
+    formatBox->addItem(QStringLiteral("Auto"), QString{});
+    formatBox->addItem(QStringLiteral("FBX (.fbx)"), QStringLiteral("fbx"));
+    formatBox->addItem(QStringLiteral("GLB (.glb)"), QStringLiteral("glb"));
+    formatBox->addItem(QStringLiteral("glTF (.gltf)"), QStringLiteral("gltf"));
+    formatBox->addItem(QStringLiteral("OBJ (.obj)"), QStringLiteral("obj"));
+    formatBox->addItem(QStringLiteral("PNG (.png)"), QStringLiteral("png"));
+    formatBox->addItem(QStringLiteral("JSON (.json)"), QStringLiteral("json"));
+    formatBox->addItem(QStringLiteral("Raw"), QStringLiteral("raw"));
+    fitComboBoxWidth(formatBox, 160, 280);
+    form->addRow(qtext(l, "export.format"), formatBox);
     auto spin = [&](const char *key, int min, int max, size_t initial) {
         auto field = new QSpinBox;
         field->setRange(min, max);
@@ -65,6 +76,7 @@ ExportDialog::ExportDialog(const Localization &l, AppSettings s, size_t selectio
     auto finish = [=, this](bool selection) {
         selected_ = selection;
         settings_.preset = exporter::ExportPreset(preset->currentIndex());
+        format_ = formatBox->currentData().toString().toStdString();
         settings_.threads = size_t(threads->value());
         settings_.io_threads = size_t(io->value());
         settings_.memory_limit_bytes = size_t(memory->value()) << 20;
@@ -76,6 +88,8 @@ ExportDialog::ExportDialog(const Localization &l, AppSettings s, size_t selectio
     connect(all, &QPushButton::clicked, this, [finish] { finish(false); });
 }
 exporter::ExportOptions ExportDialog::options() const {
-    return settings_.options(native_path(directory_->text()));
+    auto opts = settings_.options(native_path(directory_->text()));
+    opts.format = format_;
+    return opts;
 }
 }

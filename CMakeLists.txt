@@ -129,7 +129,7 @@ assetstudio_sanitizers(assetstudio_texture_blocks)
 add_library(assetstudio_texture STATIC src/texture/SimdTextureOps.cpp
     src/texture/MultiSliceTexture.cpp src/texture/TextureDecoder.cpp src/texture/SpriteExtractor.cpp src/texture/ImageEncoder.cpp)
 target_link_libraries(assetstudio_texture PRIVATE assetstudio_texture_blocks assetstudio::libdeflate)
-add_library(assetstudio_mesh STATIC src/mesh/MeshDecoder.cpp src/mesh/MeshExporter.cpp)
+add_library(assetstudio_mesh STATIC src/mesh/MeshDecoder.cpp src/mesh/MeshExporter.cpp src/mesh/FbxExporter.cpp)
 add_library(assetstudio_audio STATIC src/audio/AudioDecoder.cpp)
 add_library(assetstudio_shader STATIC src/shader/ShaderInspector.cpp src/shader/ShaderDecompiler.cpp)
 if(NOT ASSETSTUDIO_ENABLE_SHADER_DECOMPILE STREQUAL "OFF")
@@ -161,7 +161,7 @@ if(NOT ASSETSTUDIO_ENABLE_SHADER_DECOMPILE STREQUAL "OFF")
 endif()
 
 add_library(assetstudio_exporter STATIC src/exporter/PathSanitizer.cpp
-    src/exporter/Output.cpp src/exporter/PipelineExporter.cpp)
+    src/exporter/Output.cpp src/exporter/ModelBuilder.cpp src/exporter/PipelineExporter.cpp)
 foreach(module texture mesh audio shader exporter)
     add_library(assetstudio::${module} ALIAS assetstudio_${module})
     target_link_libraries(assetstudio_${module} PUBLIC assetstudio::unity)

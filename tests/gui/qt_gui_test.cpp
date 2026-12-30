@@ -673,6 +673,42 @@ TEST(ExportDialogTest, ConfiguresOptionsAndSelectionMode) {
     EXPECT_TRUE(selected_mode.selectedOnly());
 }
 
+TEST(ExportDialogTest, SelectsFbxExportFormat) {
+    gui::Localization language;
+    load_english(language);
+    gui::ExportDialog dialog(language, gui::AppSettings{}, 1, nullptr);
+    dialog.show();
+    pump_events();
+
+    auto *dir = dialog.findChild<QLineEdit *>();
+    ASSERT_NE(dir, nullptr);
+    dir->setText(QStringLiteral("/tmp/assetstudio-fbx-out"));
+
+    QComboBox *format_box = nullptr;
+    for (auto *combo : dialog.findChildren<QComboBox *>()) {
+        if (combo->findData(QStringLiteral("fbx")) >= 0) {
+            format_box = combo;
+            break;
+        }
+    }
+    ASSERT_NE(format_box, nullptr);
+    const int idx = format_box->findData(QStringLiteral("fbx"));
+    ASSERT_GE(idx, 0);
+    format_box->setCurrentIndex(idx);
+    pump_events();
+
+    QPushButton *export_all = nullptr;
+    const QString all_text = QString::fromStdString(language.text("export.export_all"));
+    for (auto *button : dialog.findChildren<QPushButton *>())
+        if (button->text() == all_text)
+            export_all = button;
+    ASSERT_NE(export_all, nullptr);
+    export_all->click();
+    pump_events();
+    EXPECT_EQ(dialog.result(), static_cast<int>(QDialog::Accepted));
+    EXPECT_EQ(dialog.options().format, "fbx");
+}
+
 TEST(SettingsDialogTest, EditsAndCancelsSettings) {
     gui::Localization language;
     load_english(language);

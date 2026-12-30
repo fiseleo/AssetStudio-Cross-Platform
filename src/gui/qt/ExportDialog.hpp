@@ -8,6 +8,7 @@ namespace assetstudio::gui {
 class ExportDialog final : public QDialog {
     QLineEdit *directory_;
     AppSettings settings_;
+    std::string format_;
     bool selected_ = false;
   public:
     ExportDialog(const Localization &, AppSettings, size_t selectionCount, QWidget *);
