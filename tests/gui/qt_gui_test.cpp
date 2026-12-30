@@ -19,6 +19,7 @@
 #include "gui/qt/TaskManagerWidget.hpp"
 #include "gui/qt/ThemeManager.hpp"
 #include "gui/qt/TypeTreeWidget.hpp"
+#include "renderer/RenderTypes.hpp"
 #include "texture/TextureTypes.hpp"
 #include "unity/assets/AssetDatabase.hpp"
 
@@ -38,21 +39,27 @@
 #include <QGraphicsTextItem>
 #include <QLineEdit>
 #include <QMenuBar>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QTest>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QVariant>
+#include <QWheelEvent>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -64,6 +71,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #ifndef ASSETSTUDIO_I18N_DIR
 #define ASSETSTUDIO_I18N_DIR "resources/i18n"
@@ -799,6 +809,463 @@ TEST(PreviewWidgetTest, DisplaysPlaceholderImageAndMeshRenderer) {
     EXPECT_FALSE(renderer_called);
     ASSERT_EQ(preview.scene()->items().size(), qsizetype{1});
     EXPECT_NE(qgraphicsitem_cast<QGraphicsPixmapItem *>(preview.scene()->items().first()), nullptr);
+    preview.close();
+    pump_events();
+}
+
+namespace {
+
+namespace renderer = assetstudio::renderer;
+
+struct FrameStats {
+    size_t total = 0;
+    size_t foreground = 0;
+    size_t colored = 0;
+    double mean_r = 0;
+    double mean_g = 0;
+    double mean_b = 0;
+    double variance = 0;
+    double rgb_variance = 0;
+};
+
+int channel_difference(int a, int b) { return a >= b ? a - b : b - a; }
+
+FrameStats frame_stats(const QImage &image) {
+    FrameStats stats;
+    const QImage rgba = image.convertToFormat(QImage::Format_RGBA8888);
+    if (rgba.isNull())
+        return stats;
+
+    const int width = rgba.width();
+    const int height = rgba.height();
+    stats.total = static_cast<size_t>(width) * static_cast<size_t>(height);
+    double sum_r = 0, sum_g = 0, sum_b = 0;
+    double sum_luma = 0, sum_luma_sq = 0;
+    double sum_channel_sq = 0;
+    for (int y = 0; y < height; ++y) {
+        const uchar *row = rgba.constScanLine(y);
+        for (int x = 0; x < width; ++x) {
+            const int r = row[x * 4 + 0];
+            const int g = row[x * 4 + 1];
+            const int b = row[x * 4 + 2];
+            sum_r += static_cast<double>(r);
+            sum_g += static_cast<double>(g);
+            sum_b += static_cast<double>(b);
+            sum_channel_sq += static_cast<double>(r * r + g * g + b * b);
+            const double luma = 0.2126 * static_cast<double>(r) + 0.7152 * static_cast<double>(g) +
+                                0.0722 * static_cast<double>(b);
+            sum_luma += luma;
+            sum_luma_sq += luma * luma;
+            if (channel_difference(r, 32) > 24 || channel_difference(g, 36) > 24 ||
+                channel_difference(b, 43) > 24)
+                ++stats.foreground;
+            const int high = std::max({r, g, b});
+            const int low = std::min({r, g, b});
+            if (high - low > 24)
+                ++stats.colored;
+        }
+    }
+    if (stats.total > 0) {
+        const double count = static_cast<double>(stats.total);
+        stats.mean_r = sum_r / count;
+        stats.mean_g = sum_g / count;
+        stats.mean_b = sum_b / count;
+        const double mean_luma = sum_luma / count;
+        stats.variance = sum_luma_sq / count - mean_luma * mean_luma;
+        const double channel_count = count * 3.0;
+        const double mean_channel = (sum_r + sum_g + sum_b) / channel_count;
+        stats.rgb_variance = sum_channel_sq / channel_count - mean_channel * mean_channel;
+    }
+    return stats;
+}
+
+bool frames_equal(const QImage &first, const QImage &second) {
+    if (first.size() != second.size())
+        return false;
+    const QImage a = first.convertToFormat(QImage::Format_RGBA8888);
+    const QImage b = second.convertToFormat(QImage::Format_RGBA8888);
+    if (a.isNull() || b.isNull())
+        return a.isNull() && b.isNull();
+    for (int y = 0; y < a.height(); ++y) {
+        const size_t bytes = static_cast<size_t>(a.width()) * 4;
+        if (std::memcmp(a.constScanLine(y), b.constScanLine(y), bytes) != 0)
+            return false;
+    }
+    return true;
+}
+
+constexpr std::array<std::array<uint8_t, 3>, 4> checker_palette{{
+    {240, 50, 50},
+    {50, 220, 80},
+    {60, 90, 240},
+    {245, 220, 50},
+}};
+
+renderer::RenderTexture make_checkerboard(uint32_t width, uint32_t height, uint32_t cell) {
+    renderer::RenderTexture texture;
+    texture.width = width;
+    texture.height = height;
+    texture.rgba.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t cx = x / cell;
+            const uint32_t cy = y / cell;
+            const auto &color = checker_palette[(cx % 2u) + 2u * (cy % 2u)];
+            const size_t offset = (static_cast<size_t>(y) * static_cast<size_t>(width) +
+                                   static_cast<size_t>(x)) *
+                                  4;
+            texture.rgba[offset + 0] = color[0];
+            texture.rgba[offset + 1] = color[1];
+            texture.rgba[offset + 2] = color[2];
+            texture.rgba[offset + 3] = 255;
+        }
+    }
+    return texture;
+}
+
+texture::DecodedImage make_checker_image(uint32_t width, uint32_t height, uint32_t cell) {
+    const auto render_texture = make_checkerboard(width, height, cell);
+    texture::DecodedImage image;
+    image.width = render_texture.width;
+    image.height = render_texture.height;
+    image.rgba = render_texture.rgba;
+    return image;
+}
+
+void append_box_face(renderer::RenderMesh &mesh, const glm::vec3 &normal, const glm::vec3 &u,
+                     const glm::vec3 &v) {
+    const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+    const glm::vec3 center = normal;
+    const std::array<glm::vec3, 4> positions{center - u - v, center + u - v, center + u + v,
+                                             center - u + v};
+    const std::array<glm::vec2, 4> uvs{{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
+    for (size_t i = 0; i < positions.size(); ++i) {
+        renderer::RenderVertex vertex;
+        vertex.pos = positions[i];
+        vertex.normal = normal;
+        vertex.uv = uvs[i];
+        mesh.vertices.push_back(vertex);
+    }
+    mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+}
+
+renderer::RenderMesh make_cube_mesh() {
+    renderer::RenderMesh mesh;
+    append_box_face(mesh, {0, 0, 1}, {1, 0, 0}, {0, 1, 0});
+    append_box_face(mesh, {0, 0, -1}, {-1, 0, 0}, {0, 1, 0});
+    append_box_face(mesh, {1, 0, 0}, {0, 0, -1}, {0, 1, 0});
+    append_box_face(mesh, {-1, 0, 0}, {0, 0, 1}, {0, 1, 0});
+    append_box_face(mesh, {0, 1, 0}, {1, 0, 0}, {0, 0, -1});
+    append_box_face(mesh, {0, -1, 0}, {1, 0, 0}, {0, 0, 1});
+    return mesh;
+}
+
+renderer::RenderMesh make_skinned_bar_mesh() {
+    renderer::RenderMesh mesh;
+    constexpr float hx = 0.3f, hy = 1.0f, hz = 0.3f;
+    const glm::vec3 center{0, 1, 0};
+    struct Face {
+        glm::vec3 normal, u, v;
+    };
+    const std::array<Face, 6> faces{{
+        {{0, 0, 1}, {hx, 0, 0}, {0, hy, 0}},
+        {{0, 0, -1}, {-hx, 0, 0}, {0, hy, 0}},
+        {{1, 0, 0}, {0, 0, -hz}, {0, hy, 0}},
+        {{-1, 0, 0}, {0, 0, hz}, {0, hy, 0}},
+        {{0, 1, 0}, {hx, 0, 0}, {0, 0, -hz}},
+        {{0, -1, 0}, {hx, 0, 0}, {0, 0, hz}},
+    }};
+    for (const auto &face : faces) {
+        const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+        const glm::vec3 face_center = center + face.normal * glm::vec3{hx, hy, hz};
+        const std::array<glm::vec3, 4> positions{
+            face_center - face.u - face.v, face_center + face.u - face.v,
+            face_center + face.u + face.v, face_center - face.u + face.v};
+        const std::array<glm::vec2, 4> uvs{{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
+        for (size_t i = 0; i < positions.size(); ++i) {
+            renderer::RenderVertex vertex;
+            vertex.pos = positions[i];
+            vertex.normal = face.normal;
+            vertex.uv = uvs[i];
+            if (positions[i].y > 1.0f) {
+                vertex.bone_indices = glm::uvec4{1u, 0u, 0u, 0u};
+                vertex.bone_weights = glm::vec4{1.0f, 0.0f, 0.0f, 0.0f};
+            } else {
+                vertex.bone_indices = glm::uvec4{0u, 0u, 0u, 0u};
+                vertex.bone_weights = glm::vec4{1.0f, 0.0f, 0.0f, 0.0f};
+            }
+            mesh.vertices.push_back(vertex);
+        }
+        mesh.indices.insert(mesh.indices.end(),
+                            {base, base + 1, base + 2, base, base + 2, base + 3});
+    }
+    return mesh;
+}
+
+std::vector<renderer::Joint> make_bar_joints() {
+    renderer::Joint root;
+    root.parent = -1;
+    root.inverse_bind = glm::mat4{1.0f};
+    renderer::Joint limb;
+    limb.parent = 0;
+    limb.translation = {0.0f, 1.0f, 0.0f};
+    limb.inverse_bind = glm::translate(glm::mat4{1.0f}, glm::vec3{0.0f, -1.0f, 0.0f});
+    return {root, limb};
+}
+
+renderer::AnimationClip make_rotating_clip() {
+    renderer::AnimationClip clip;
+    clip.duration = 1.0f;
+    renderer::AnimationTrack track;
+    track.joint = 1u;
+    track.rotations = {
+        {0.0f, glm::quat{1.0f, 0.0f, 0.0f, 0.0f}},
+        {1.0f, glm::angleAxis(glm::radians(90.0f), glm::vec3{0.0f, 0.0f, 1.0f})},
+    };
+    clip.tracks.push_back(track);
+    return clip;
+}
+
+QSize expected_preview_size(const gui::PreviewWidget &preview) {
+    return preview.viewport()->size().expandedTo(QSize{64, 64}).boundedTo(QSize{2048, 2048});
+}
+
+void expect_valid_scene(gui::PreviewWidget &preview) {
+    auto *scene = preview.scene();
+    ASSERT_NE(scene, nullptr);
+    const QList<QGraphicsItem *> items = scene->items();
+    ASSERT_FALSE(items.isEmpty());
+    bool has_pixmap = false;
+    for (QGraphicsItem *item : items) {
+        ASSERT_NE(item, nullptr);
+        EXPECT_FALSE(item->boundingRect().isEmpty());
+        if (auto *pixmap = qgraphicsitem_cast<QGraphicsPixmapItem *>(item)) {
+            has_pixmap = true;
+            EXPECT_FALSE(pixmap->pixmap().isNull());
+        }
+    }
+    EXPECT_TRUE(has_pixmap);
+    EXPECT_FALSE(scene->sceneRect().isEmpty());
+}
+
+} // namespace
+
+TEST(PreviewWidgetVulkanTest, RendersMeshOrbitZoomAndModes) {
+    gui::PreviewWidget preview;
+    preview.resize(384, 384);
+    preview.show();
+    pump_events();
+
+    const renderer::RenderMesh mesh = make_cube_mesh();
+    const renderer::RenderTexture checker = make_checkerboard(64, 64, 8);
+    renderer::MaterialParams material;
+    material.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+    material.metallic = 0.0f;
+    material.roughness = 0.45f;
+    preview.displayMesh(mesh, material, &checker);
+    pump_events();
+
+    if (!preview.isVulkanActive())
+        GTEST_SKIP() << "Vulkan backend unavailable on this host";
+    EXPECT_TRUE(preview.isVulkanActive());
+    EXPECT_EQ(preview.backendName(), "Vulkan");
+
+    const QImage initial = preview.currentFrame();
+    ASSERT_FALSE(initial.isNull());
+    EXPECT_EQ(initial.size(), expected_preview_size(preview));
+    const FrameStats initial_stats = frame_stats(initial);
+    EXPECT_GT(initial_stats.total, size_t{0});
+    EXPECT_GT(initial_stats.foreground, initial_stats.total / size_t{20});
+    EXPECT_GT(initial_stats.colored, initial_stats.total / size_t{50});
+    EXPECT_GT(initial_stats.variance, 20.0);
+    EXPECT_GT(initial_stats.rgb_variance, 20.0);
+
+    const QByteArray check_out = qgetenv("ASSETSTUDIO_PREVIEW_CHECK_OUT");
+    if (!check_out.isEmpty()) {
+        ASSERT_TRUE(initial.save(QString::fromLocal8Bit(check_out), "PNG"))
+            << check_out.constData();
+    }
+
+    const QPoint center = preview.viewport()->rect().center();
+    const QPoint drag_start = center + QPoint{-40, -20};
+    const QPoint drag_end = center + QPoint{40, 20};
+    const float yaw_before = preview.camera().yaw;
+    QTest::mousePress(preview.viewport(), Qt::LeftButton, Qt::NoModifier, drag_start);
+    pump_events();
+    QTest::mouseMove(preview.viewport(), drag_end);
+    pump_events();
+    QTest::mouseRelease(preview.viewport(), Qt::LeftButton, Qt::NoModifier, drag_end);
+    pump_events();
+    EXPECT_NE(preview.camera().yaw, yaw_before);
+    const QImage orbited = preview.currentFrame();
+    ASSERT_FALSE(orbited.isNull());
+    EXPECT_FALSE(frames_equal(initial, orbited));
+
+    const float distance_before = preview.camera().distance;
+    QWheelEvent wheel(QPointF(center), QPointF(preview.viewport()->mapToGlobal(center)), QPoint(),
+                      QPoint(0, 120), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(preview.viewport(), &wheel);
+    pump_events();
+    EXPECT_LT(preview.camera().distance, distance_before);
+    const QImage zoomed = preview.currentFrame();
+    ASSERT_FALSE(zoomed.isNull());
+    EXPECT_FALSE(frames_equal(orbited, zoomed));
+
+    const std::array<renderer::RenderMode, 4> modes{
+        renderer::RenderMode::Lit, renderer::RenderMode::Wireframe,
+        renderer::RenderMode::Normals, renderer::RenderMode::UV};
+    const std::array<const char *, 4> mode_names{"Lit", "Wireframe", "Normals", "UV"};
+    std::array<QImage, 4> mode_frames;
+    for (size_t i = 0; i < modes.size(); ++i) {
+        preview.setRenderMode(modes[i]);
+        pump_events();
+        EXPECT_EQ(preview.renderMode(), modes[i]);
+        mode_frames[i] = preview.currentFrame();
+        ASSERT_FALSE(mode_frames[i].isNull()) << mode_names[i];
+        EXPECT_EQ(mode_frames[i].size(), expected_preview_size(preview)) << mode_names[i];
+        const FrameStats stats = frame_stats(mode_frames[i]);
+        EXPECT_GT(stats.total, size_t{0}) << mode_names[i];
+        EXPECT_GT(stats.foreground, size_t{50}) << mode_names[i];
+        EXPECT_GT(stats.variance, 0.0) << mode_names[i];
+    }
+    for (size_t i = 0; i < mode_frames.size(); ++i)
+        for (size_t j = i + 1; j < mode_frames.size(); ++j)
+            EXPECT_FALSE(frames_equal(mode_frames[i], mode_frames[j]))
+                << mode_names[i] << " vs " << mode_names[j];
+
+    preview.setRenderMode(renderer::RenderMode::Lit);
+    preview.close();
+    pump_events();
+}
+
+TEST(PreviewWidgetVulkanTest, RendersTextureMaterialAndAnimation) {
+    gui::PreviewWidget preview;
+    preview.resize(384, 384);
+    preview.show();
+    pump_events();
+
+    const renderer::RenderTexture checker = make_checkerboard(64, 64, 8);
+    const texture::DecodedImage image = make_checker_image(64, 64, 8);
+    preview.displayTextureVulkan(image);
+    pump_events();
+
+    if (!preview.isVulkanActive())
+        GTEST_SKIP() << "Vulkan backend unavailable on this host";
+    EXPECT_TRUE(preview.isVulkanActive());
+    const QImage texture_frame = preview.currentFrame();
+    ASSERT_FALSE(texture_frame.isNull());
+    EXPECT_EQ(texture_frame.size(), QSize(64, 64));
+    const FrameStats texture_stats = frame_stats(texture_frame);
+    EXPECT_GT(texture_stats.foreground, texture_stats.total / size_t{4});
+    EXPECT_GT(texture_stats.mean_r, 50.0);
+    EXPECT_GT(texture_stats.mean_g, 50.0);
+    EXPECT_GT(texture_stats.mean_b, 50.0);
+    EXPECT_GT(texture_stats.rgb_variance, 500.0);
+
+    renderer::MaterialParams material;
+    material.base_color = {0.85f, 0.45f, 0.25f, 1.0f};
+    material.metallic = 0.15f;
+    material.roughness = 0.35f;
+    preview.displayMaterial(material, nullptr);
+    pump_events();
+    const QImage plain_material = preview.currentFrame();
+    ASSERT_FALSE(plain_material.isNull());
+    const FrameStats plain_stats = frame_stats(plain_material);
+    EXPECT_GT(plain_stats.foreground, plain_stats.total / size_t{20});
+    EXPECT_GT(plain_stats.variance, 5.0);
+
+    preview.displayMaterial(material, &checker);
+    pump_events();
+    const QImage textured_material = preview.currentFrame();
+    ASSERT_FALSE(textured_material.isNull());
+    const FrameStats textured_stats = frame_stats(textured_material);
+    EXPECT_GT(textured_stats.foreground, textured_stats.total / size_t{20});
+    EXPECT_GT(textured_stats.colored, textured_stats.total / size_t{50});
+    EXPECT_GT(textured_stats.rgb_variance, 5.0);
+
+    const renderer::RenderMesh bar = make_skinned_bar_mesh();
+    const auto joints = make_bar_joints();
+    const renderer::AnimationClip clip = make_rotating_clip();
+    renderer::MaterialParams animation_material;
+    animation_material.base_color = {1.0f, 1.0f, 1.0f, 1.0f};
+    animation_material.roughness = 0.4f;
+    preview.displayAnimation(bar, joints, clip, animation_material, &checker);
+    pump_events();
+
+    preview.setAnimationTime(0.0f);
+    pump_events();
+    const QImage start_frame = preview.currentFrame();
+    ASSERT_FALSE(start_frame.isNull());
+    const FrameStats start_stats = frame_stats(start_frame);
+    EXPECT_GT(start_stats.foreground, start_stats.total / size_t{50});
+    EXPECT_GT(start_stats.variance, 1.0);
+
+    preview.setAnimationTime(0.5f);
+    pump_events();
+    const QImage middle_frame = preview.currentFrame();
+    ASSERT_FALSE(middle_frame.isNull());
+    EXPECT_FLOAT_EQ(preview.animationTime(), 0.5f);
+    const FrameStats middle_stats = frame_stats(middle_frame);
+    EXPECT_GT(middle_stats.foreground, middle_stats.total / size_t{50});
+    EXPECT_GT(middle_stats.variance, 1.0);
+    EXPECT_FALSE(frames_equal(start_frame, middle_frame));
+
+    preview.close();
+    pump_events();
+}
+
+TEST(PreviewWidgetVulkanTest, FallsBackGracefullyWhenVulkanDisabled) {
+    gui::PreviewWidget preview;
+    preview.resize(320, 240);
+    preview.show();
+    pump_events();
+
+    preview.setVulkanEnabled(false);
+    pump_events();
+    ASSERT_FALSE(preview.isVulkanActive());
+    EXPECT_EQ(preview.backendName(), "Software");
+
+    const renderer::RenderMesh mesh = make_cube_mesh();
+    const renderer::RenderTexture checker = make_checkerboard(64, 64, 8);
+    const texture::DecodedImage image = make_checker_image(64, 64, 8);
+    renderer::MaterialParams material;
+    material.base_color = {0.8f, 0.5f, 0.3f, 1.0f};
+    material.roughness = 0.5f;
+
+    preview.displayTextureVulkan(image);
+    pump_events();
+    ASSERT_FALSE(preview.isVulkanActive());
+    ASSERT_FALSE(preview.currentFrame().isNull());
+    EXPECT_EQ(preview.currentFrame().size(), QSize(64, 64));
+    expect_valid_scene(preview);
+
+    preview.displayMesh(mesh, material, &checker);
+    pump_events();
+    ASSERT_FALSE(preview.currentFrame().isNull());
+    EXPECT_GT(preview.currentFrame().size().width(), 0);
+    EXPECT_GT(preview.currentFrame().size().height(), 0);
+    EXPECT_GT(frame_stats(preview.currentFrame()).foreground, size_t{0});
+    expect_valid_scene(preview);
+
+    preview.displayMaterial(material, &checker);
+    pump_events();
+    ASSERT_FALSE(preview.currentFrame().isNull());
+    EXPECT_GT(frame_stats(preview.currentFrame()).foreground, size_t{0});
+    expect_valid_scene(preview);
+
+    const renderer::RenderMesh bar = make_skinned_bar_mesh();
+    const auto joints = make_bar_joints();
+    const renderer::AnimationClip clip = make_rotating_clip();
+    preview.displayAnimation(bar, joints, clip, material, &checker);
+    pump_events();
+    ASSERT_FALSE(preview.currentFrame().isNull());
+    EXPECT_GT(frame_stats(preview.currentFrame()).foreground, size_t{0});
+    expect_valid_scene(preview);
+    preview.setAnimationTime(0.25f);
+    pump_events();
+    ASSERT_FALSE(preview.currentFrame().isNull());
+    expect_valid_scene(preview);
+
     preview.close();
     pump_events();
 }

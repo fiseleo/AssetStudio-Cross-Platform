@@ -41,8 +41,13 @@ if(ASSETSTUDIO_HAS_GUI)
         Qt6::Widgets
         Qt6::Test
         assetstudio::gui_core
+        assetstudio::renderer_core
         GTest::gtest
     )
+    if(TARGET assetstudio::renderer_vulkan)
+        target_link_libraries(gui_qt_tests PRIVATE assetstudio::renderer_vulkan)
+        target_compile_definitions(gui_qt_tests PRIVATE ASSETSTUDIO_HAS_VULKAN_RENDERER=1)
+    endif()
     assetstudio_warnings(gui_qt_tests)
     assetstudio_sanitizers(gui_qt_tests)
     add_test(NAME gui_qt_tests COMMAND gui_qt_tests)

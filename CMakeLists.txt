@@ -164,7 +164,12 @@ if(NOT ASSETSTUDIO_ENABLE_GUI STREQUAL "OFF")
         set_target_properties(assetstudio-gui PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
         target_compile_definitions(assetstudio-gui PRIVATE ASSETSTUDIO_HAS_GUI=1
             ASSETSTUDIO_CATALOG_DIR="${PROJECT_SOURCE_DIR}/resources/i18n")
-        target_link_libraries(assetstudio-gui PRIVATE assetstudio::gui_core Qt6::Widgets Qt6::Gui Qt6::Core)
+        target_link_libraries(assetstudio-gui PRIVATE assetstudio::gui_core assetstudio::renderer_core
+            Qt6::Widgets Qt6::Gui Qt6::Core)
+        if(TARGET assetstudio::renderer_vulkan)
+            target_link_libraries(assetstudio-gui PRIVATE assetstudio::renderer_vulkan)
+            target_compile_definitions(assetstudio-gui PRIVATE ASSETSTUDIO_HAS_VULKAN_RENDERER=1)
+        endif()
         assetstudio_warnings(assetstudio-gui)
         assetstudio_sanitizers(assetstudio-gui)
         install(TARGETS assetstudio-gui RUNTIME DESTINATION bin)

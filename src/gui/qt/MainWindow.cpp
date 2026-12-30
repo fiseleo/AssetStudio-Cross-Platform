@@ -11,6 +11,8 @@
 #include "ThemeManager.hpp"
 #include "TypeTreeWidget.hpp"
 #include "exporter/PipelineExporter.hpp"
+#include "mesh/MeshDecoder.hpp"
+#include "unity/Parse.hpp"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDockWidget>
@@ -45,8 +47,150 @@ struct Loaded {
 struct Inspection {
     InspectorModel model;
     texture::DecodedImage image;
+    std::optional<renderer::RenderMesh> mesh;
+    renderer::MaterialParams material;
     std::string error;
 };
+
+using namespace unity::detail;
+
+const unity::AssetRecord *resolve(unity::AssetDatabase &db, const unity::AssetRecord &source,
+                                  const unity::SerializedFile &file, unity::PPtr<> ref) {
+    if (ref.is_null())
+        return nullptr;
+    std::filesystem::path external;
+    if (ref.file_id) {
+        if (ref.file_id < 0 || size_t(ref.file_id) > file.externals.size())
+            return nullptr;
+        external = std::filesystem::path(file.externals[size_t(ref.file_id - 1)].path).filename();
+    }
+    for (const auto &record : db.records()) {
+        if (record.path_id != ref.path_id)
+            continue;
+        if (ref.file_id ? (std::filesystem::path(record.internal_file).filename() == external ||
+                           std::filesystem::path(record.source_file).filename() == external)
+                        : (record.internal_file == source.internal_file && record.source_file == source.source_file))
+            return &record;
+    }
+    return nullptr;
+}
+
+// A stripped MeshFilter has two consecutive pointers. Skinned renderers need
+// the TypeTree because the renderer fields preceding m_Mesh vary by version.
+Bytes previewField(const unity::ObjectReader &reader, std::string_view name) {
+    const auto &file = reader.file();
+    if (auto tree = file.tree(reader.info()); tree && !tree->nodes.empty()) {
+        for (auto field : take(unity::TypeTreeSerializer::fields(*tree, reader.reader())))
+            if (field.name == name)
+                return field.data;
+        return {};
+    }
+    if (reader.info().class_id == 137)
+        return {};
+    size_t stride = file.header.version >= 14 ? 12 : 8;
+    size_t offset = file.target_platform == -2 ? 4 + 2 * stride : 0;
+    if (reader.info().class_id == 33)
+        offset += stride;
+    return reader.raw().subspan(std::min(offset, reader.raw().size()));
+}
+
+unity::PPtr<> readPointer(Cursor &r, const unity::SerializedFile &file) {
+    return {r.i32(), file.header.version >= 14 ? r.get<int64_t>() : r.i32()};
+}
+
+const unity::AssetRecord *linkedMesh(unity::AssetDatabase &db, const unity::AssetRecord &object) {
+    auto owner = take(db.object(object.asset_id));
+    auto &file = owner->reader.file();
+    Cursor components(previewField(owner->reader, "m_Component"), file.header.endian);
+    bool legacy = !file.version.at_least(5, 5);
+    for (auto n = components.count(file.header.version >= 14 ? 12 : 8); n; --n) {
+        if (legacy)
+            components.skip(4);
+        auto component = resolve(db, object, file, readPointer(components, file));
+        if (!component || (component->class_id != 33 && component->class_id != 137))
+            continue;
+        auto filter = take(db.object(component->asset_id));
+        auto &source = filter->reader.file();
+        auto field = previewField(filter->reader, "m_Mesh");
+        if (field.empty())
+            continue;
+        Cursor pointer(field, source.header.endian);
+        auto mesh = resolve(db, *component, source, readPointer(pointer, source));
+        if (mesh && mesh->class_id == 43)
+            return mesh;
+    }
+    return nullptr;
+}
+
+renderer::RenderMesh previewMesh(unity::AssetDatabase &db, const unity::AssetRecord &asset) {
+    auto record = asset.class_id == 1 ? linkedMesh(db, asset) : &asset;
+    require(record, "GameObject has no resolvable mesh");
+    auto object = take(db.object(record->asset_id));
+    auto &source = std::get<unity::Mesh>(object->value);
+    io::ByteBuffer streamed;
+    if (source.vertex_buffer.empty() && source.stream.size) {
+        require(source.stream.size <= (256u << 20), "Mesh stream too large for preview");
+        auto stream = take(db.stream(record->asset_id, source.stream));
+        streamed = take(stream.read_range(0, size_t(source.stream.size)));
+    }
+    auto decoded = take(mesh::MeshDecoder::decode(*object, streamed));
+    renderer::RenderMesh result;
+    result.vertices.resize(decoded.positions.size());
+    for (size_t i = 0; i < result.vertices.size(); ++i) {
+        auto &vertex = result.vertices[i];
+        auto p = decoded.positions[i];
+        vertex.pos = {p[0], p[1], p[2]};
+        if (i < decoded.normals.size()) {
+            auto n = decoded.normals[i];
+            vertex.normal = {n[0], n[1], n[2]};
+        }
+        if (i < decoded.uv[0].size())
+            vertex.uv = {decoded.uv[0][i][0], decoded.uv[0][i][1]};
+        if (i < decoded.joints.size() && i < decoded.weights.size()) {
+            auto j = decoded.joints[i];
+            auto w = decoded.weights[i];
+            vertex.bone_indices = {j[0], j[1], j[2], j[3]};
+            vertex.bone_weights = {w[0], w[1], w[2], w[3]};
+        }
+    }
+    for (auto &part : decoded.primitives)
+        if (part.mode == 4)
+            result.indices.insert(result.indices.end(), part.indices.begin(), part.indices.end());
+    require(!result.indices.empty(), "Mesh has no triangles to preview");
+    return result;
+}
+
+renderer::MaterialParams previewMaterial(unity::AssetDatabase &db, uint64_t id) {
+    renderer::MaterialParams params;
+    auto object = db.object(id);
+    if (!object)
+        return params;
+    if (auto material = std::get_if<unity::Material>(&(*object)->value))
+        for (auto &keyword : material->keywords)
+            if (keyword == "_DOUBLESIDED_ON")
+                params.double_sided = true;
+    auto dump = (*object)->dump();
+    if (!dump || !dump->contains("m_SavedProperties"))
+        return params;
+    auto &saved = dump->at("m_SavedProperties");
+    for (const auto &entry : saved.value("m_Colors", nlohmann::json::array())) {
+        const auto &color = entry.at("second");
+        if (entry.at("first") == "_Color" || entry.at("first") == "_BaseColor")
+            params.base_color = {color.value("r", 1.f), color.value("g", 1.f),
+                                 color.value("b", 1.f), color.value("a", 1.f)};
+    }
+    for (const auto &entry : saved.value("m_Floats", nlohmann::json::array())) {
+        auto &key = entry.at("first");
+        float value = entry.at("second").get<float>();
+        if (key == "_Metallic")
+            params.metallic = value;
+        else if (key == "_Glossiness" || key == "_Smoothness")
+            params.roughness = 1 - value;
+        else if (key == "_Cull")
+            params.double_sided = value == 0;
+    }
+    return params;
+}
 }
 
 MainWindow::MainWindow(AppSettings s, Localization l, std::filesystem::path catalogs, std::filesystem::path config)
@@ -373,12 +517,22 @@ void MainWindow::inspect(uint64_t id) {
     inspecting_ = run(l_.text("panel.inspector"), [db = db_, id, result](auto &token, auto &) {
         auto &a = db->records().at(id - 1);
         result->model = InspectorModel::build(a, db.get());
-        if (!token.is_cancelled() && (a.class_id == 28 || a.class_id == 213)) {
+        if (token.is_cancelled())
+            return;
+        if (a.class_id == 28 || a.class_id == 213 || a.class_id == 89) {
             auto image = exporter::PipelineExporter::preview(*db, a);
             if (image)
                 result->image = std::move(*image);
             else
                 result->error = image.error().message;
+        } else if (a.class_id == 43 || a.class_id == 1) {
+            auto mesh = checked([&] { return previewMesh(*db, a); });
+            if (mesh)
+                result->mesh = std::move(*mesh);
+            else
+                result->error = mesh.error().message;
+        } else if (a.class_id == 21) {
+            result->material = checked([&] { return previewMaterial(*db, id); }).value_or(renderer::MaterialParams{});
         }
     }, [this, result, id](const JobInfo &job) {
         if (job.id != inspecting_ || job.status != JobStatus::Completed)
@@ -387,8 +541,17 @@ void MainWindow::inspect(uint64_t id) {
         inspector_->display(result->model);
         tree_->display(result->model);
         dump_->display(result->model, a.serialized_size);
-        auto label = result->error.empty() ? a.class_name : result->error;
-        preview_->display(result->image, QString::fromStdString(label), a.class_id == 43 ? id : 0);
+        if (!result->image.rgba.empty())
+            preview_->displayTextureVulkan(result->image);
+        else if (result->mesh)
+            preview_->displayMesh(std::move(*result->mesh));
+        else if (a.class_id == 21)
+            preview_->displayMaterial(result->material);
+        else if (a.class_id == 74)
+            preview_->display({}, tr("AnimationClip %1\nPreview requires a matching rig and mesh.")
+                                      .arg(QString::fromStdString(a.name)));
+        else
+            preview_->display({}, QString::fromStdString(result->error.empty() ? a.class_name : result->error));
     });
 }
 
