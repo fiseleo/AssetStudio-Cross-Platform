@@ -1,4 +1,5 @@
 #include "ShaderInspector.hpp"
+#include "ShaderDecompiler.hpp"
 #include "unity/Parse.hpp"
 namespace assetstudio::shader {
 using namespace unity::detail;
@@ -7,15 +8,24 @@ namespace {
 Json blob(Bytes b) {
     require(b.size() <= 64u << 20, "Shader blob too large");
     std::string_view s(reinterpret_cast<const char *>(b.data()), b.size());
-    auto kind = s.contains("DXBC")                                                           ? "DXBC"
-                : s.contains("\x03\x02\x23\x07")                                             ? "SPIR-V"
-                : s.contains("#version") || s.contains("gl_Position")                        ? "GLSL"
-                : s.contains("@vertex") || s.contains("@fragment") || s.contains("@compute") ? "WGSL"
-                : s.find('\0') == s.npos                                                     ? "text"
-                                                                                             : "binary";
+    std::string_view kind =
+        s.contains("DXBC")                                                           ? "DXBC"
+        : s.contains("\x03\x02\x23\x07")                                             ? "SPIR-V"
+        : s.contains("#version") || s.contains("gl_Position")                        ? "GLSL"
+        : s.contains("@vertex") || s.contains("@fragment") || s.contains("@compute") ? "WGSL"
+        : s.find('\0') == s.npos                                                     ? "text"
+                                                                                     : "binary";
     Json j = {{"format", kind}, {"size", b.size()}};
-    if (std::string_view(kind) == "text" || std::string_view(kind) == "GLSL" ||
-        std::string_view(kind) == "WGSL")
+    if (kind == "DXBC" || kind == "SPIR-V") {
+        auto glsl = kind == "DXBC" ? decompile_dxbc_to_glsl(b) : spirv_to_glsl(b);
+        if (glsl) {
+            j["glsl"] = std::move(*glsl);
+            j["decompiled"] = true;
+        } else {
+            j["decompile_error"] = glsl.error().message;
+        }
+    }
+    if (kind == "text" || kind == "GLSL" || kind == "WGSL")
         j["text"] = s;
     else {
         constexpr char hex[] = "0123456789abcdef";
@@ -203,7 +213,10 @@ Result<std::string> ShaderInspector::dump(const unity::CoreObject &o, bool json,
         auto text = "Shader " + encode(j["name"]) + "\nProperties " + encode(j["properties"]) +
                     "\nPasses " + encode(j["passes"]) + "\n";
         auto append = [&](const Json &v) {
-            text += "\n// " + v.value("format", "") + "\n" + v.value("text", v.value("hex", "")) + "\n";
+            text += "\n// " + v.value("format", "") + "\n";
+            const auto *key = v.contains("glsl") ? "glsl" : v.contains("text") ? "text" : "hex";
+            text += v.at(key).get_ref<const std::string &>();
+            text += '\n';
         };
         if (j.contains("script"))
             append(j["script"]);

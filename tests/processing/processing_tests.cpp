@@ -10,6 +10,7 @@
 #include "io/Endian.hpp"
 #include "mesh/MeshDecoder.hpp"
 #include "mesh/MeshExporter.hpp"
+#include "shader/ShaderDecompiler.hpp"
 #include "shader/ShaderInspector.hpp"
 #include "texture/ImageEncoder.hpp"
 #include "texture/SimdTextureOps.hpp"
@@ -1966,6 +1967,286 @@ TEST(ShaderInspectorTest, DumpsShaderCoreObjectsAsTextAndJson) {
     ASSERT_TRUE(legacy_text);
     EXPECT_NE(legacy_text->find("// GLSL"), std::string::npos);
     EXPECT_NE(legacy_text->find("gl_Position"), std::string::npos);
+}
+
+// ===========================================================================
+// ShaderDecompiler
+// ===========================================================================
+
+// Minimal valid SPIR-V vertex shader:
+//   #version 450
+//   void main() { gl_Position = vec4(0.0); }
+constexpr std::array<uint32_t, 70> kValidSpirvVertex = {
+    0x07230203, 0x00010000, 0x00070000, 0x0000000b, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
+    0x00000000, 0x00000001, 0x0006000f, 0x00000000, 0x00000001, 0x6e69616d, 0x00000000, 0x00000002,
+    0x00040005, 0x00000001, 0x6e69616d, 0x00000000, 0x00030005, 0x00000002, 0x00736f70, 0x00040047,
+    0x00000002, 0x0000000b, 0x00000000, 0x00020013, 0x00000003, 0x00030021, 0x00000004, 0x00000003,
+    0x00030016, 0x00000005, 0x00000020, 0x00040017, 0x00000006, 0x00000005, 0x00000004, 0x0004002b,
+    0x00000005, 0x00000007, 0x00000000, 0x0007002c, 0x00000006, 0x00000008, 0x00000007, 0x00000007,
+    0x00000007, 0x00000007, 0x00040020, 0x00000009, 0x00000003, 0x00000006, 0x0004003b, 0x00000009,
+    0x00000002, 0x00000003, 0x00050036, 0x00000003, 0x00000001, 0x00000000, 0x00000004, 0x000200f8,
+    0x0000000a, 0x0003003e, 0x00000002, 0x00000008, 0x000100fd, 0x00010038,
+};
+
+// Minimal valid SM4 DXBC container with a ps_4_0 RET instruction and a valid
+// DXBC checksum. The contained SPIR-V is a valid (empty) fragment shader.
+constexpr std::array<uint8_t, 56> kValidDxbcPs40 = {
+    0x44, 0x58, 0x42, 0x43, 0xb1, 0x0e, 0x26, 0x4e, 0xce, 0xa3, 0x9f, 0x22, 0xb3, 0xd6, 0x64, 0x2c,
+    0xea, 0x1a, 0xc7, 0xe8, 0x01, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x24, 0x00, 0x00, 0x00, 0x53, 0x48, 0x44, 0x52, 0x0c, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x01,
+};
+
+Bytes spirv_words_to_bytes(std::span<const uint32_t> words) {
+    Bytes out;
+    out.reserve(words.size() * sizeof(uint32_t));
+    for (uint32_t word : words) put_le<uint32_t>(out, word);
+    return out;
+}
+
+TEST(ShaderDecompilerTest, DecompilesValidSpirvAndByteViewWithUnalignedPrefix) {
+    const std::span<const uint32_t> words(kValidSpirvVertex);
+    if (!shader::has_spirv_to_glsl()) {
+        auto unsupported = shader::spirv_to_glsl(words);
+        ASSERT_FALSE(unsupported);
+        EXPECT_EQ(unsupported.error().code, ErrorCode::NotSupported);
+        const Bytes bytes = spirv_words_to_bytes(words);
+        auto byte_unsupported = shader::spirv_to_glsl(byte_view(bytes));
+        ASSERT_FALSE(byte_unsupported);
+        EXPECT_EQ(byte_unsupported.error().code, ErrorCode::NotSupported);
+        return;
+    }
+
+    auto glsl = shader::spirv_to_glsl(words);
+    ASSERT_TRUE(glsl) << glsl.error().message;
+    EXPECT_FALSE(glsl->empty());
+    EXPECT_NE(glsl->find("#version"), std::string::npos);
+    EXPECT_NE(glsl->find("main("), std::string::npos);
+    EXPECT_NE(glsl->find("gl_Position"), std::string::npos);
+
+    const Bytes spirv = spirv_words_to_bytes(words);
+    auto from_bytes = shader::spirv_to_glsl(byte_view(spirv));
+    ASSERT_TRUE(from_bytes) << from_bytes.error().message;
+    EXPECT_EQ(*from_bytes, *glsl);
+
+    // Unity may prepend metadata, leaving the SPIR-V magic unaligned.
+    Bytes prefixed{0xAA, 0xBB, 0xCC};
+    prefixed.insert(prefixed.end(), spirv.begin(), spirv.end());
+    auto prefixed_glsl = shader::spirv_to_glsl(byte_view(prefixed));
+    ASSERT_TRUE(prefixed_glsl) << prefixed_glsl.error().message;
+    EXPECT_EQ(*prefixed_glsl, *glsl);
+}
+
+TEST(ShaderDecompilerTest, DecompilesMinimalSm4DxbcContainer) {
+    const Bytes dxbc(kValidDxbcPs40.begin(), kValidDxbcPs40.end());
+    if (!shader::has_dxbc_to_spirv()) {
+        auto unsupported = shader::dxbc_to_spirv(byte_view(dxbc));
+        ASSERT_FALSE(unsupported);
+        EXPECT_EQ(unsupported.error().code, ErrorCode::NotSupported);
+        auto glsl = shader::decompile_dxbc_to_glsl(byte_view(dxbc));
+        ASSERT_FALSE(glsl);
+        EXPECT_EQ(glsl.error().code, ErrorCode::NotSupported);
+        return;
+    }
+
+    auto spirv = shader::dxbc_to_spirv(byte_view(dxbc));
+    ASSERT_TRUE(spirv) << spirv.error().message;
+    ASSERT_FALSE(spirv->empty());
+    EXPECT_EQ(spirv->front(), 0x07230203u);
+
+    Bytes prefixed{'M', 'E', 'T', 'A', 0};
+    prefixed.insert(prefixed.end(), dxbc.begin(), dxbc.end());
+    auto prefixed_spirv = shader::dxbc_to_spirv(byte_view(prefixed));
+    ASSERT_TRUE(prefixed_spirv) << prefixed_spirv.error().message;
+    EXPECT_EQ(*prefixed_spirv, *spirv);
+
+    auto glsl = shader::decompile_dxbc_to_glsl(byte_view(dxbc));
+    if (!shader::has_spirv_to_glsl()) {
+        ASSERT_FALSE(glsl);
+        EXPECT_EQ(glsl.error().code, ErrorCode::NotSupported);
+        return;
+    }
+    ASSERT_TRUE(glsl) << glsl.error().message;
+    EXPECT_FALSE(glsl->empty());
+    EXPECT_NE(glsl->find("#version"), std::string::npos);
+    EXPECT_NE(glsl->find("main("), std::string::npos);
+}
+
+TEST(ShaderDecompilerTest, RejectsMalformedDxbcAndSpirvInputs) {
+    const Bytes valid_dxbc(kValidDxbcPs40.begin(), kValidDxbcPs40.end());
+    const auto expect_dxbc_error = [&](const Bytes& bytes, ErrorCode when_supported) {
+        auto result = shader::dxbc_to_spirv(byte_view(bytes));
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code,
+                  shader::has_dxbc_to_spirv() ? when_supported : ErrorCode::NotSupported);
+    };
+    const ErrorCode dxbc_corrupt =
+        shader::has_dxbc_to_spirv() ? ErrorCode::CorruptData : ErrorCode::NotSupported;
+    for (size_t length = 0; length < valid_dxbc.size(); ++length) {
+        Bytes truncated(valid_dxbc.begin(),
+                        valid_dxbc.begin() + static_cast<std::ptrdiff_t>(length));
+        expect_dxbc_error(truncated, dxbc_corrupt);
+    }
+    expect_dxbc_error(Bytes{}, dxbc_corrupt);
+    expect_dxbc_error(Bytes{'D', 'X', 'B', 'C'}, dxbc_corrupt);
+    expect_dxbc_error(Bytes(32, 0), dxbc_corrupt);
+
+    Bytes bad_size = valid_dxbc;
+    bad_size[24] = 0xff;
+    expect_dxbc_error(bad_size, dxbc_corrupt);
+    Bytes bad_chunk_count = valid_dxbc;
+    bad_chunk_count[28] = 0xff;
+    expect_dxbc_error(bad_chunk_count, dxbc_corrupt);
+    Bytes bad_chunk_offset = valid_dxbc;
+    bad_chunk_offset[32] = 0xff;
+    expect_dxbc_error(bad_chunk_offset, dxbc_corrupt);
+
+    if (shader::has_dxbc_to_spirv()) {
+        Bytes bad_checksum = valid_dxbc;
+        bad_checksum[4] ^= 0xff;
+        auto result = shader::dxbc_to_spirv(byte_view(bad_checksum));
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code, ErrorCode::ParseError);
+        EXPECT_FALSE(result.error().message.empty());
+    }
+
+    const Bytes malformed_dxbc{'D', 'X', 'B', 'C', 0, 1, 2, 3};
+    auto malformed_glsl = shader::decompile_dxbc_to_glsl(byte_view(malformed_dxbc));
+    ASSERT_FALSE(malformed_glsl);
+    const ErrorCode decompile_malformed = (!shader::has_spirv_to_glsl() || !shader::has_dxbc_to_spirv())
+                                              ? ErrorCode::NotSupported
+                                              : ErrorCode::CorruptData;
+    EXPECT_EQ(malformed_glsl.error().code, decompile_malformed);
+
+    const auto expect_spirv_error = [&](auto&& result, ErrorCode when_supported) {
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error().code,
+                  shader::has_spirv_to_glsl() ? when_supported : ErrorCode::NotSupported);
+    };
+
+    const std::span<const uint32_t> words(kValidSpirvVertex);
+    expect_spirv_error(shader::spirv_to_glsl(std::span<const uint32_t>()), ErrorCode::CorruptData);
+    const std::array<uint32_t, 4> short_words{0x07230203, 0x00010000, 0x00070000, 0x0000000b};
+    expect_spirv_error(shader::spirv_to_glsl(std::span<const uint32_t>(short_words)),
+                       ErrorCode::CorruptData);
+    auto bad_magic = kValidSpirvVertex;
+    bad_magic[0] = 0xDEADBEEFu;
+    expect_spirv_error(shader::spirv_to_glsl(std::span<const uint32_t>(bad_magic)),
+                       ErrorCode::CorruptData);
+    auto zero_bound = kValidSpirvVertex;
+    zero_bound[3] = 0;
+    expect_spirv_error(shader::spirv_to_glsl(std::span<const uint32_t>(zero_bound)),
+                       ErrorCode::CorruptData);
+    auto huge_bound = kValidSpirvVertex;
+    huge_bound[3] = 0x400000u;
+    expect_spirv_error(shader::spirv_to_glsl(std::span<const uint32_t>(huge_bound)),
+                       ErrorCode::CorruptData);
+    expect_spirv_error(shader::spirv_to_glsl(words.first(8)), ErrorCode::ParseError);
+
+    const Bytes valid_spirv = spirv_words_to_bytes(words);
+    const Bytes empty_bytes;
+    expect_spirv_error(shader::spirv_to_glsl(byte_view(empty_bytes)), ErrorCode::CorruptData);
+    const Bytes bad_magic_bytes{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+    expect_spirv_error(shader::spirv_to_glsl(byte_view(bad_magic_bytes)), ErrorCode::CorruptData);
+    const Bytes misaligned_bytes{0x03, 0x02, 0x23, 0x07, 0x00};
+    expect_spirv_error(shader::spirv_to_glsl(byte_view(misaligned_bytes)), ErrorCode::CorruptData);
+    const Bytes only_magic{0x03, 0x02, 0x23, 0x07};
+    expect_spirv_error(shader::spirv_to_glsl(byte_view(only_magic)), ErrorCode::CorruptData);
+    const Bytes truncated_spirv(valid_spirv.begin(),
+                                valid_spirv.begin() + static_cast<std::ptrdiff_t>(32));
+    expect_spirv_error(shader::spirv_to_glsl(byte_view(truncated_spirv)), ErrorCode::ParseError);
+}
+
+TEST(ShaderInspectorTest, DecompilesSpirvScriptAndCompressedBlob) {
+    const Bytes spirv = spirv_words_to_bytes(kValidSpirvVertex);
+    unity::Shader shader;
+    shader.name = "SpirvShader";
+    shader.script = byte_view(spirv);
+    auto info = shader::ShaderInspector::inspect(shader);
+    ASSERT_TRUE(info) << info.error().message;
+    ASSERT_TRUE(info->contains("script"));
+    const auto& script = info->at("script");
+    EXPECT_EQ(script.at("format"), "SPIR-V");
+    EXPECT_EQ(script.at("size"), spirv.size());
+    EXPECT_TRUE(script.contains("hex"));
+    if (shader::has_spirv_to_glsl()) {
+        ASSERT_TRUE(script.contains("glsl"));
+        EXPECT_EQ(script.at("decompiled"), true);
+        const std::string glsl = script.at("glsl").get<std::string>();
+        EXPECT_NE(glsl.find("#version"), std::string::npos);
+        EXPECT_NE(glsl.find("main("), std::string::npos);
+    } else {
+        EXPECT_FALSE(script.contains("glsl"));
+        EXPECT_FALSE(script.contains("decompiled"));
+        EXPECT_TRUE(script.contains("decompile_error"));
+    }
+
+    unity::Shader blob_shader;
+    blob_shader.name = "SpirvBlob";
+    blob_shader.compressed_blob = byte_view(spirv);
+    auto blob_info = shader::ShaderInspector::inspect(blob_shader);
+    ASSERT_TRUE(blob_info) << blob_info.error().message;
+    ASSERT_EQ(blob_info->at("subprograms").size(), 1u);
+    const auto& sub = blob_info->at("subprograms").at(0);
+    EXPECT_EQ(sub.at("format"), "SPIR-V");
+    EXPECT_EQ(sub.at("size"), spirv.size());
+    if (shader::has_spirv_to_glsl()) {
+        ASSERT_TRUE(sub.contains("glsl"));
+        EXPECT_EQ(sub.at("decompiled"), true);
+        const std::string glsl = sub.at("glsl").get<std::string>();
+        EXPECT_NE(glsl.find("#version"), std::string::npos);
+        EXPECT_NE(glsl.find("main("), std::string::npos);
+    } else {
+        EXPECT_FALSE(sub.contains("glsl"));
+        EXPECT_FALSE(sub.contains("decompiled"));
+        EXPECT_TRUE(sub.contains("decompile_error"));
+    }
+}
+
+TEST(ShaderInspectorTest, DumpsDecompiledSpirvGlslInsteadOfRawHex) {
+    const Bytes spirv = spirv_words_to_bytes(kValidSpirvVertex);
+    std::string binary;
+    binary.reserve(spirv.size());
+    for (uint8_t byte : spirv) binary.push_back(static_cast<char>(byte));
+    auto object = make_core_object("5.4.0f1", 48, shader_legacy_object("SpirvShader", binary));
+    ASSERT_TRUE(object.has_value());
+
+    auto text = shader::ShaderInspector::dump(*object, false);
+    ASSERT_TRUE(text) << text.error().message;
+    EXPECT_NE(text->find("Shader \"SpirvShader\""), std::string::npos);
+    if (shader::has_spirv_to_glsl()) {
+        EXPECT_NE(text->find("// SPIR-V"), std::string::npos);
+        EXPECT_NE(text->find("#version"), std::string::npos);
+        EXPECT_NE(text->find("void main()"), std::string::npos);
+        EXPECT_NE(text->find("gl_Position"), std::string::npos);
+        std::string hex;
+        hex.reserve(spirv.size() * 2);
+        constexpr char digits[] = "0123456789abcdef";
+        for (uint8_t byte : spirv) {
+            const size_t value = byte;
+            hex.push_back(digits[value >> 4]);
+            hex.push_back(digits[value & 15]);
+        }
+        EXPECT_EQ(text->find(hex), std::string::npos);
+    }
+}
+
+TEST(ShaderInspectorTest, SurfacesNonfatalDecompileErrorForCorruptDxbcBlob) {
+    const Bytes dxbc{'D', 'X', 'B', 'C', 0, 1, 2, 3};
+    unity::Shader shader;
+    shader.name = "CorruptDxbc";
+    shader.compressed_blob = byte_view(dxbc);
+    auto info = shader::ShaderInspector::inspect(shader);
+    ASSERT_TRUE(info) << info.error().message;
+    ASSERT_EQ(info->at("subprograms").size(), 1u);
+    const auto& blob = info->at("subprograms").at(0);
+    EXPECT_EQ(blob.at("format"), "DXBC");
+    EXPECT_EQ(blob.at("size"), dxbc.size());
+    EXPECT_TRUE(blob.contains("hex"));
+    EXPECT_TRUE(blob.contains("decompile_error"));
+    EXPECT_FALSE(blob.at("decompile_error").get<std::string>().empty());
+    EXPECT_FALSE(blob.contains("glsl"));
+    EXPECT_FALSE(blob.contains("decompiled"));
 }
 
 } // namespace
