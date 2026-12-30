@@ -1792,6 +1792,92 @@ TEST(FbxExporterTest, ExportsValidBinaryFbxWithSkeletonSkinAndMorphs) {
     ASSERT_EQ(std::memcmp(fbx->data() + fbx->size() - 16, kFooterMagic, 16), 0);
 }
 
+TEST(FbxExporterTest, ExportsBinaryFbxWithAnimationStackAndCurves) {
+    mesh::FbxScene scene;
+    scene.name = "AnimatedRig";
+
+    mesh::FbxNode root;
+    root.name = "Root";
+    root.parent = -1;
+    scene.nodes.push_back(root);
+
+    mesh::FbxNode pelvis;
+    pelvis.name = "Bip001 Pelvis";
+    pelvis.parent = 0;
+    pelvis.is_bone = true;
+    pelvis.translation = {0.0, 1.0, 0.0};
+    scene.nodes.push_back(pelvis);
+
+    mesh::FbxMeshBinding binding;
+    binding.node_index = 0;
+    binding.bone_nodes = {1};
+    binding.mesh = make_export_mesh();
+    binding.mesh.bind_poses = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1.0f, 0, 1}};
+    binding.mesh.joints = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    binding.mesh.weights = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
+    scene.meshes.push_back(std::move(binding));
+
+    mesh::FbxAnimationClip clip;
+    clip.name = "Idle_Test";
+    clip.sample_rate = 30.0;
+    clip.duration = 1.0;
+    mesh::FbxBoneTrack tr;
+    tr.node_index = 1;
+    tr.translations = {{0.0, {0.0, 1.0, 0.0}}, {0.5, {0.0, 1.25, 0.0}}, {1.0, {0.0, 1.0, 0.0}}};
+    tr.rotations_deg = {{0.0, {0.0, 0.0, 0.0}}, {0.5, {0.0, 45.0, 0.0}}, {1.0, {0.0, 0.0, 0.0}}};
+    tr.scales = {{0.0, {1.0, 1.0, 1.0}}, {1.0, {1.0, 1.0, 1.0}}};
+    clip.tracks.push_back(std::move(tr));
+    mesh::FbxBlendShapeTrack bstr;
+    bstr.mesh_index = 0;
+    bstr.channel_name = "Smile";
+    bstr.weights = {{0.0, 0.0}, {0.5, 100.0}, {1.0, 0.0}};
+    clip.blend_shapes.push_back(std::move(bstr));
+    scene.animations.push_back(std::move(clip));
+
+    auto fbx = mesh::FbxExporter::export_scene(scene);
+    ASSERT_TRUE(fbx) << fbx.error().message;
+    ASSERT_GT(fbx->size(), 400u);
+
+    int anim_stacks = 0, anim_layers = 0, curve_nodes = 0, anim_curves = 0, op_conns = 0;
+    auto parse_nodes = [&](auto&& self, size_t offset, size_t limit, int depth) -> size_t {
+        while (offset + 13 <= limit) {
+            const uint32_t end_off = io::read_le<uint32_t>(fbx->data() + offset);
+            const uint32_t num_props = io::read_le<uint32_t>(fbx->data() + offset + 4);
+            const uint32_t prop_len = io::read_le<uint32_t>(fbx->data() + offset + 8);
+            const uint8_t name_len = (*fbx)[offset + 12];
+            if (end_off == 0 && num_props == 0 && prop_len == 0 && name_len == 0)
+                return offset + 13;
+            const size_t header_end = offset + 13 + name_len;
+            if (header_end + prop_len > end_off || end_off > limit) {
+                ADD_FAILURE() << "Invalid FBX node bounds";
+                return limit;
+            }
+            const std::string name(reinterpret_cast<const char*>(fbx->data() + offset + 13), name_len);
+            if (depth == 1) {
+                if (name == "AnimationStack") ++anim_stacks;
+                else if (name == "AnimationLayer") ++anim_layers;
+                else if (name == "AnimationCurveNode") ++curve_nodes;
+                else if (name == "AnimationCurve") ++anim_curves;
+                else if (name == "C" && num_props == 4) ++op_conns;
+            }
+            if (header_end + prop_len < end_off) {
+                const size_t child_end = self(self, header_end + prop_len, end_off, depth + 1);
+                EXPECT_EQ(child_end, end_off) << "Node " << name << " child block mismatch";
+            }
+            offset = end_off;
+        }
+        ADD_FAILURE() << "Missing null record terminator at depth " << depth;
+        return offset;
+    };
+    const size_t top_end = parse_nodes(parse_nodes, 27, fbx->size(), 0);
+    EXPECT_LT(top_end, fbx->size());
+    EXPECT_EQ(anim_stacks, 1);
+    EXPECT_EQ(anim_layers, 1);
+    EXPECT_EQ(curve_nodes, 4);   // T, R, S, DeformPercent
+    EXPECT_EQ(anim_curves, 10);  // 3 + 3 + 3 + 1
+    EXPECT_EQ(op_conns, 14);     // 4 target OP + 10 curve OP
+}
+
 // ===========================================================================
 // AudioDecoder
 // ===========================================================================

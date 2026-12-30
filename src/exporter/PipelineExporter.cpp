@@ -57,7 +57,7 @@ std::string format(const AssetRecord &a, const ExportOptions &o) {
                  (f == "png" || f == "bmp" || f == "tga")) ||
                 (a.class_id == 28 && f == "dds") ||
                 (a.class_id == 43 && (f == "glb" || f == "gltf" || f == "obj" || f == "fbx")) ||
-                ((a.class_id == 1 || a.class_id == 95 || a.class_id == 137) && f == "fbx") ||
+                ((a.class_id == 1 || a.class_id == 74 || a.class_id == 95 || a.class_id == 137) && f == "fbx") ||
                 (a.class_id == 83 &&
                  (f == "fsb" || f == "wav" || f == "ogg" || f == "mp3" || f == "fadpcm")) ||
                 (a.class_id == 329 && (f == "mp4" || f == "video")),
@@ -284,6 +284,14 @@ size_t estimate(Job &j, const ExportOptions &o) {
                  uint64_t(m.bind_poses.size()) * 2048;
         }
         n += uint64_t(j.fbx_scene->nodes.size()) * 1024;
+        for (const auto &anim : j.fbx_scene->animations) {
+            uint64_t keys = 0;
+            for (const auto &tr : anim.tracks)
+                keys += tr.translations.size() + tr.rotations_deg.size() + tr.scales.size();
+            for (const auto &bs : anim.blend_shapes)
+                keys += bs.weights.size();
+            n += keys * 128 + (1u << 16);
+        }
         require(j.read <= o.memory_limit_bytes && n <= o.memory_limit_bytes - j.read,
                 "Asset exceeds memory limit", ErrorCode::LimitExceeded);
         j.workspace = size_t(n);
@@ -291,8 +299,12 @@ size_t estimate(Job &j, const ExportOptions &o) {
     }
     auto &value = j.object->value;
     uint64_t n = 0;
-    if (j.fmt == "json" && !std::holds_alternative<Shader>(value))
-        n = j.read * 48 + (1u << 20);
+    if (j.fmt == "json" && !std::holds_alternative<Shader>(value)) {
+        const uint64_t min_n = j.read * 16 + (1u << 20);
+        require(j.read <= o.memory_limit_bytes && min_n <= o.memory_limit_bytes - j.read,
+                "Asset exceeds memory limit", ErrorCode::LimitExceeded);
+        n = std::min<uint64_t>(o.memory_limit_bytes - j.read, j.read * 64 + (4u << 20));
+    }
     else if (auto *t = std::get_if<Texture2D>(&value)) {
         require(t->width > 0 && t->height > 0, "Invalid texture size");
         auto w = uint32_t(t->width), h = uint32_t(t->height);
@@ -358,7 +370,7 @@ std::vector<Output> encode(const AssetDatabase &db, const Job &j, ExportPreset p
         auto tree = file.tree(o.reader.info());
         auto value = tree && !tree->nodes.empty()
                          ? take(TypeTreeSerializer::dump(*tree, o.reader.reader(), 64, file.ref_types,
-                                                         j.workspace / 3))
+                                                         j.workspace))
                          : take(o.dump());
         return {{bytes(value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)), {}}};
     }
@@ -614,7 +626,7 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
                     auto scratch = take(reserve(std::min<size_t>(chunk, a->serialized_size)));
                     pass = media(db, *a, *pin, raw);
                 } else if (fmt == "fbx" && model_index &&
-                           (a->class_id == 1 || a->class_id == 43 || a->class_id == 95 ||
+                           (a->class_id == 1 || a->class_id == 43 || a->class_id == 74 || a->class_id == 95 ||
                             a->class_id == 137)) {
                     job.input = take(reserve(a->serialized_size));
                     auto scene = take(ModelBuilder::build(*model_index, *a));

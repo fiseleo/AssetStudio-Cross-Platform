@@ -161,7 +161,7 @@ if(NOT ASSETSTUDIO_ENABLE_SHADER_DECOMPILE STREQUAL "OFF")
 endif()
 
 add_library(assetstudio_exporter STATIC src/exporter/PathSanitizer.cpp
-    src/exporter/Output.cpp src/exporter/ModelBuilder.cpp src/exporter/PipelineExporter.cpp)
+    src/exporter/Output.cpp src/exporter/AnimationDecoder.cpp src/exporter/ModelBuilder.cpp src/exporter/PipelineExporter.cpp)
 foreach(module texture mesh audio shader exporter)
     add_library(assetstudio::${module} ALIAS assetstudio_${module})
     target_link_libraries(assetstudio_${module} PUBLIC assetstudio::unity)

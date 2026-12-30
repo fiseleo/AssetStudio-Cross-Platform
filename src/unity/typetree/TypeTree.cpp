@@ -247,9 +247,11 @@ struct Walker {
         require(n.level <= depth && n.level <= 64 && work > 0, "TypeTree traversal limit",
                 ErrorCode::LimitExceeded);
         --work;
-        charge(memory, 128 + n.name.size());
         auto start = r.r.pos();
         auto stop = end(i);
+        const bool is_scalar_leaf =
+            (i + 1 == stop) && n.type != "string" && n.type != "TypelessData";
+        charge(memory, is_scalar_leaf ? size_t{16} : (128 + n.name.size()));
         Json value;
         bool align = n.meta_flag & 0x4000;
         if (n.type == "string") {
@@ -339,7 +341,7 @@ Result<Json> TypeTreeSerializer::dump(const TypeTree &tree, io::BinaryReader rea
     return checked([&]() -> Json {
         if (tree.nodes.empty())
             return {{"note", "TypeTree unavailable"}, {"size", reader.remaining()}};
-        Walker w{tree.nodes, Cursor({}), false, depth, 1000000, std::min<size_t>(memory_limit, 64u << 20), {}};
+        Walker w{tree.nodes, Cursor({}), false, depth, 8000000, std::min<size_t>(memory_limit, 256u << 20), {}};
         w.r.r = reader;
         w.refs = refs;
         w.frame = std::ranges::any_of(tree.nodes, [](const auto &n) {
@@ -351,7 +353,7 @@ Result<Json> TypeTreeSerializer::dump(const TypeTree &tree, io::BinaryReader rea
 Result<std::vector<FieldView>> TypeTreeSerializer::fields(const TypeTree &tree, io::BinaryReader reader) {
     return checked([&] {
         require(!tree.nodes.empty(), "No TypeTree");
-        Walker w{tree.nodes, Cursor({}), true, 64, 1000000, 64 << 20, {}};
+        Walker w{tree.nodes, Cursor({}), true, 64, 8000000, 256u << 20, {}};
         w.r.r = reader;
         w.read(0);
         return std::move(w.views);

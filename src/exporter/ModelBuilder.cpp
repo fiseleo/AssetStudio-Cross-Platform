@@ -1,4 +1,5 @@
 #include "ModelBuilder.hpp"
+#include "AnimationDecoder.hpp"
 #include "PathSanitizer.hpp"
 #include "mesh/MeshDecoder.hpp"
 #include "unity/Parse.hpp"
@@ -8,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace assetstudio::exporter {
@@ -62,7 +64,7 @@ struct TransformData {
     PPtr<> father;
     std::vector<PPtr<>> children;
     std::array<double, 3> pos{0.0, 0.0, 0.0};
-    std::array<double, 4> rot{0.0, 0.0, 0.0, 1.0}; // xyzw
+    std::array<double, 4> rot{0.0, 0.0, 0.0, 1.0};
     std::array<double, 3> scale{1.0, 1.0, 1.0};
 };
 
@@ -75,7 +77,8 @@ TransformData read_transform(const ObjectReader &reader) {
             if (field.level != 1)
                 continue;
             Cursor r(field.data, endian);
-            if (field.name == "m_GameObject" && r.r.remaining() >= (file.header.version >= 14 ? 12u : 8u)) {
+            if (field.name == "m_GameObject" &&
+                r.r.remaining() >= (file.header.version >= 14 ? 12u : 8u)) {
                 td.game_object = read_pptr(r, file);
             } else if (field.name == "m_Father" &&
                        r.r.remaining() >= (file.header.version >= 14 ? 12u : 8u)) {
@@ -93,7 +96,6 @@ TransformData read_transform(const ObjectReader &reader) {
         return td;
     }
 
-    // Binary fallback for stripped Transform (4) / RectTransform (224)
     Cursor r(reader.raw(), endian);
     if (file.target_platform == -2)
         r.skip(file.header.version >= 14 ? 28u : 20u);
@@ -202,11 +204,80 @@ PPtr<> get_pptr_field(const ObjectReader &reader, std::string_view field_name) {
     return read_pptr(r, file);
 }
 
-void build_mesh_binding(ModelIndex &index, const AssetRecord &renderer_rec,
-                        const ObjectReader &renderer_reader, int node_idx, bool is_skinned,
-                        const std::unordered_map<uint64_t, int> &transform_to_node,
-                        const std::unordered_map<uint32_t, int> &hash_to_node,
-                        std::vector<mesh::FbxMeshBinding> &out_meshes, size_t decode_limit) {
+void register_path_hashes(const std::string &full_path, int idx,
+                          std::unordered_map<uint32_t, int> &hash_to_node,
+                          std::unordered_map<std::string, int> &path_to_node) {
+    if (full_path.empty()) {
+        hash_to_node.try_emplace(unity_crc32(""), idx);
+        path_to_node.try_emplace("", idx);
+        return;
+    }
+    std::string_view cur = full_path;
+    for (;;) {
+        hash_to_node.try_emplace(unity_crc32(cur), idx);
+        path_to_node.try_emplace(std::string(cur), idx);
+        const size_t slash = cur.find('/');
+        if (slash == std::string_view::npos)
+            break;
+        cur.remove_prefix(slash + 1);
+    }
+}
+
+void collect_controller_clips(ModelIndex &index, const AssetRecord &controller_rec,
+                              std::unordered_set<uint64_t> &visited_ctrl,
+                              std::unordered_set<uint64_t> &seen_clips,
+                              std::vector<const AssetRecord *> &out_clips) {
+    if (!visited_ctrl.insert(controller_rec.asset_id).second)
+        return;
+    auto obj = index.db().object(controller_rec.asset_id);
+    if (!obj)
+        return;
+    const auto &reader = (*obj)->reader;
+    const auto &file = reader.file();
+
+    if (controller_rec.class_id == 221) {
+        // AnimatorOverrideController
+        Bytes clips_data = find_field(reader, "m_Clips", 1);
+        if (!clips_data.empty()) {
+            Cursor r(clips_data, file.header.endian);
+            const size_t ptr_size = file.header.version >= 14 ? 12u : 8u;
+            if (r.r.remaining() >= 4) {
+                const uint32_t count = r.u32();
+                if (count <= 4096 && uint64_t(count) * (ptr_size * 2u) <= r.r.remaining()) {
+                    for (uint32_t i = 0; i < count; ++i) {
+                        PPtr<> orig_ref = read_pptr(r, file);
+                        PPtr<> over_ref = read_pptr(r, file);
+                        const AssetRecord *clip = index.resolve(controller_rec, file, over_ref);
+                        if (!clip)
+                            clip = index.resolve(controller_rec, file, orig_ref);
+                        if (clip && clip->class_id == 74 &&
+                            seen_clips.insert(clip->asset_id).second)
+                            out_clips.push_back(clip);
+                    }
+                }
+            }
+        }
+        PPtr<> base_ref = get_pptr_field(reader, "m_Controller");
+        if (const auto *base = index.resolve(controller_rec, file, base_ref))
+            collect_controller_clips(index, *base, visited_ctrl, seen_clips, out_clips);
+    } else if (controller_rec.class_id == 91) {
+        // AnimatorController
+        auto refs = read_pptr_array(find_field(reader, "m_AnimationClips", 1), file);
+        for (const auto &ref : refs) {
+            const auto *clip = index.resolve(controller_rec, file, ref);
+            if (clip && clip->class_id == 74 && seen_clips.insert(clip->asset_id).second)
+                out_clips.push_back(clip);
+        }
+    }
+}
+
+void build_mesh_binding(
+    ModelIndex &index, const AssetRecord &renderer_rec, const ObjectReader &renderer_reader,
+    int node_idx, bool is_skinned, const std::unordered_map<uint64_t, int> &transform_to_node,
+    const std::unordered_map<uint32_t, int> &hash_to_node,
+    std::vector<mesh::FbxMeshBinding> &out_meshes,
+    std::unordered_map<uint32_t, std::pair<int, std::string>> &blendshape_hash_map,
+    size_t decode_limit) {
     const auto &rfile = renderer_reader.file();
     PPtr<> mesh_ref = get_pptr_field(renderer_reader, "m_Mesh");
     const auto *mesh_rec = index.resolve(renderer_rec, rfile, mesh_ref);
@@ -241,7 +312,6 @@ void build_mesh_binding(ModelIndex &index, const AssetRecord &renderer_rec,
     mesh::FbxMeshBinding binding;
     binding.node_index = node_idx;
 
-    // Resolve material names
     auto mat_refs = read_pptr_array(find_field(renderer_reader, "m_Materials", 1), rfile);
     binding.materials.reserve(decoded->primitives.size());
     for (size_t i = 0; i < decoded->primitives.size(); ++i) {
@@ -251,7 +321,6 @@ void build_mesh_binding(ModelIndex &index, const AssetRecord &renderer_rec,
             binding.materials.push_back("Material_" + std::to_string(i));
     }
 
-    // Resolve bone nodes for SkinnedMeshRenderer
     if (is_skinned && !decoded->bind_poses.empty()) {
         const size_t bone_count = decoded->bind_poses.size();
         binding.bone_nodes.assign(bone_count, -1);
@@ -265,7 +334,6 @@ void build_mesh_binding(ModelIndex &index, const AssetRecord &renderer_rec,
                 binding.bone_nodes[bi] = it->second;
         }
 
-        // Fill any unresolved bone slots from m_BoneNameHashes
         if (umesh->bone_name_hashes.size() == bone_count) {
             for (size_t bi = 0; bi < bone_count; ++bi) {
                 if (binding.bone_nodes[bi] >= 0)
@@ -277,8 +345,229 @@ void build_mesh_binding(ModelIndex &index, const AssetRecord &renderer_rec,
         }
     }
 
+    const int mesh_idx = static_cast<int>(out_meshes.size());
+    for (const auto &mt : decoded->morph_targets) {
+        if (mt.name.empty())
+            continue;
+        blendshape_hash_map.try_emplace(unity_crc32("blendShape." + mt.name),
+                                        std::make_pair(mesh_idx, mt.name));
+        blendshape_hash_map.try_emplace(unity_crc32(mt.name), std::make_pair(mesh_idx, mt.name));
+    }
+
     binding.mesh = std::move(*decoded);
     out_meshes.push_back(std::move(binding));
+}
+
+struct BuiltRig {
+    mesh::FbxScene scene;
+    std::unordered_map<uint64_t, int> transform_to_node;
+    std::unordered_map<uint32_t, int> hash_to_node;
+    std::unordered_map<std::string, int> path_to_node;
+    std::unordered_map<uint32_t, std::pair<int, std::string>> blendshape_hash_map;
+    std::vector<const AssetRecord *> discovered_clips;
+};
+
+core::Result<BuiltRig> build_rig_from_go(ModelIndex &index, const AssetRecord &start_go,
+                                         const AssetRecord *single_smr, size_t decode_limit) {
+    return checked([&]() -> BuiltRig {
+        auto &db = index.db();
+        auto find_transform = [&](const AssetRecord &go_rec) -> const AssetRecord * {
+            auto obj = db.object(go_rec.asset_id);
+            if (!obj)
+                return nullptr;
+            const auto &file = (*obj)->reader.file();
+            auto go = read_game_object((*obj)->reader, go_rec);
+            for (const auto &comp : go.components) {
+                const auto *crec = index.resolve(go_rec, file, comp);
+                if (crec && (crec->class_id == 4 || crec->class_id == 224))
+                    return crec;
+            }
+            return nullptr;
+        };
+
+        const AssetRecord *root_tr = find_transform(start_go);
+        require(root_tr != nullptr, "GameObject has no Transform component", ErrorCode::NotFound);
+
+        std::unordered_set<uint64_t> up_visited;
+        up_visited.insert(root_tr->asset_id);
+        for (;;) {
+            auto trobj = db.object(root_tr->asset_id);
+            if (!trobj)
+                break;
+            auto td = read_transform((*trobj)->reader);
+            const auto *parent = index.resolve(*root_tr, (*trobj)->reader.file(), td.father);
+            if (!parent || (parent->class_id != 4 && parent->class_id != 224) ||
+                !up_visited.insert(parent->asset_id).second)
+                break;
+            root_tr = parent;
+        }
+
+        BuiltRig rig;
+        std::unordered_set<uint64_t> visited_tr;
+        struct NodeInfo {
+            int node_index;
+            const AssetRecord *go_rec;
+            std::string path;
+        };
+        std::vector<NodeInfo> traversed;
+
+        auto walk = [&](auto &&self, const AssetRecord &tr_rec, int parent_idx,
+                        const std::string &parent_path) -> void {
+            if (!visited_tr.insert(tr_rec.asset_id).second || rig.scene.nodes.size() >= 16384)
+                return;
+            auto trobj = db.object(tr_rec.asset_id);
+            if (!trobj)
+                return;
+            const auto &tfile = (*trobj)->reader.file();
+            TransformData td = read_transform((*trobj)->reader);
+            const auto *go_rec = index.resolve(tr_rec, tfile, td.game_object);
+            std::string node_name = go_rec ? go_rec->name : std::string{};
+            if (go_rec && node_name.empty()) {
+                auto go_obj = db.object(go_rec->asset_id);
+                if (go_obj)
+                    node_name = read_game_object((*go_obj)->reader, *go_rec).name;
+            }
+            if (node_name.empty())
+                node_name = "Node_" + std::to_string(tr_rec.path_id);
+
+            mesh::FbxNode node;
+            node.name = node_name;
+            node.parent = parent_idx;
+            node.translation = {-td.pos[0], td.pos[1], td.pos[2]};
+            node.rotation_deg = mesh::FbxExporter::quat_to_euler_xyz_deg(
+                {td.rot[0], -td.rot[1], -td.rot[2], td.rot[3]});
+            node.scale = {td.scale[0], td.scale[1], td.scale[2]};
+
+            const int idx = static_cast<int>(rig.scene.nodes.size());
+            rig.scene.nodes.push_back(std::move(node));
+            rig.transform_to_node[tr_rec.asset_id] = idx;
+
+            const std::string path = parent_path.empty()
+                                         ? (parent_idx < 0 ? "" : node_name)
+                                         : (parent_path + "/" + node_name);
+            register_path_hashes(path, idx, rig.hash_to_node, rig.path_to_node);
+            rig.hash_to_node.try_emplace(unity_crc32(node_name), idx);
+
+            if (go_rec)
+                traversed.push_back({idx, go_rec, path});
+
+            for (const auto &child_ref : td.children) {
+                const auto *child = index.resolve(tr_rec, tfile, child_ref);
+                if (child && (child->class_id == 4 || child->class_id == 224))
+                    self(self, *child, idx, path);
+            }
+        };
+
+        walk(walk, *root_tr, -1, "");
+        require(!rig.scene.nodes.empty(), "Hierarchy produced no nodes");
+        rig.scene.name = rig.scene.nodes[0].name;
+
+        std::unordered_set<uint64_t> visited_ctrl, seen_clips;
+        for (const auto &info : traversed) {
+            if (!info.go_rec)
+                continue;
+            auto go_obj = db.object(info.go_rec->asset_id);
+            if (!go_obj)
+                continue;
+            const auto &gfile = (*go_obj)->reader.file();
+            auto go = read_game_object((*go_obj)->reader, *info.go_rec);
+
+            const AssetRecord *mesh_filter = nullptr;
+            const AssetRecord *mesh_renderer = nullptr;
+            for (const auto &comp_ref : go.components) {
+                const auto *crec = index.resolve(*info.go_rec, gfile, comp_ref);
+                if (!crec)
+                    continue;
+                if (crec->class_id == 137) {
+                    if (single_smr && crec->asset_id != single_smr->asset_id)
+                        continue;
+                    auto smr_obj = db.object(crec->asset_id);
+                    if (smr_obj) {
+                        build_mesh_binding(index, *crec, (*smr_obj)->reader, info.node_index, true,
+                                           rig.transform_to_node, rig.hash_to_node,
+                                           rig.scene.meshes, rig.blendshape_hash_map, decode_limit);
+                    }
+                } else if (crec->class_id == 33) {
+                    mesh_filter = crec;
+                } else if (crec->class_id == 23) {
+                    mesh_renderer = crec;
+                } else if (crec->class_id == 95) {
+                    auto anim_obj = db.object(crec->asset_id);
+                    if (anim_obj) {
+                        PPtr<> ctrl_ref = get_pptr_field((*anim_obj)->reader, "m_Controller");
+                        if (const auto *ctrl =
+                                index.resolve(*crec, (*anim_obj)->reader.file(), ctrl_ref))
+                            collect_controller_clips(index, *ctrl, visited_ctrl, seen_clips,
+                                                     rig.discovered_clips);
+                    }
+                } else if (crec->class_id == 111) {
+                    auto anim_obj = db.object(crec->asset_id);
+                    if (anim_obj) {
+                        auto refs = read_pptr_array(
+                            find_field((*anim_obj)->reader, "m_Animations", 1),
+                            (*anim_obj)->reader.file());
+                        for (const auto &ref : refs) {
+                            const auto *clip = index.resolve(*crec, (*anim_obj)->reader.file(), ref);
+                            if (clip && clip->class_id == 74 &&
+                                seen_clips.insert(clip->asset_id).second)
+                                rig.discovered_clips.push_back(clip);
+                        }
+                    }
+                }
+            }
+            if (!single_smr && mesh_filter) {
+                auto mf_obj = db.object(mesh_filter->asset_id);
+                if (mf_obj) {
+                    PPtr<> mref = get_pptr_field((*mf_obj)->reader, "m_Mesh");
+                    const auto *mrec = index.resolve(*mesh_filter, (*mf_obj)->reader.file(), mref);
+                    if (mrec && mrec->class_id == 43) {
+                        auto mesh_obj = db.object(mrec->asset_id);
+                        if (mesh_obj) {
+                            const auto *umesh = std::get_if<Mesh>(&(*mesh_obj)->value);
+                            io::ByteBuffer streamed;
+                            if (umesh && umesh->vertex_buffer.empty() && umesh->stream.size) {
+                                if (auto st = db.stream(mrec->asset_id, umesh->stream)) {
+                                    if (auto buf = st->read_range(0, size_t(umesh->stream.size)))
+                                        streamed = std::move(*buf);
+                                }
+                            }
+                            if (umesh) {
+                                if (auto decoded =
+                                        mesh::MeshDecoder::decode(**mesh_obj, streamed, decode_limit)) {
+                                    if (decoded->name.empty())
+                                        decoded->name =
+                                            mrec->name.empty() ? info.go_rec->name : mrec->name;
+                                    mesh::FbxMeshBinding binding;
+                                    binding.node_index = info.node_index;
+                                    if (mesh_renderer) {
+                                        if (auto mr_obj = db.object(mesh_renderer->asset_id)) {
+                                            auto mat_refs = read_pptr_array(
+                                                find_field((*mr_obj)->reader, "m_Materials", 1),
+                                                (*mr_obj)->reader.file());
+                                            binding.materials.reserve(decoded->primitives.size());
+                                            for (size_t i = 0; i < decoded->primitives.size(); ++i) {
+                                                if (i < mat_refs.size())
+                                                    binding.materials.push_back(material_name(
+                                                        index, *mesh_renderer,
+                                                        (*mr_obj)->reader.file(), mat_refs[i], i));
+                                                else
+                                                    binding.materials.push_back("Material_" +
+                                                                                std::to_string(i));
+                                            }
+                                        }
+                                    }
+                                    binding.mesh = std::move(*decoded);
+                                    rig.scene.meshes.push_back(std::move(binding));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return rig;
+    });
 }
 
 } // namespace
@@ -290,6 +579,10 @@ ModelIndex::ModelIndex(AssetDatabase &db) : db_(db) {
         by_path_id_[r.path_id].push_back(&r);
         if (r.class_id == 137)
             skinned_by_source_[r.source_file].push_back(&r);
+        else if (r.class_id == 95)
+            animators_.push_back(&r);
+        else if (r.class_id == 74)
+            animation_clips_.push_back(&r);
     }
 }
 
@@ -372,7 +665,81 @@ core::Result<mesh::FbxScene> ModelBuilder::build(ModelIndex &index, const AssetR
     return checked([&]() -> mesh::FbxScene {
         auto &db = index.db();
 
-        // If exporting a Mesh directly, try upgrading to its SkinnedMeshRenderer in the same source.
+        // Standalone AnimationClip (74) -> FBX (with best matching loaded rig if available)
+        if (record.class_id == 74) {
+            auto clip_obj = take(db.object(record.asset_id));
+            auto decoded = take(AnimationDecoder::decode(clip_obj->reader));
+            if (decoded.name.empty())
+                decoded.name = record.name.empty() ? ("Clip_" + std::to_string(record.path_id))
+                                                   : record.name;
+
+            // Find best matching Animator rig among loaded records (bounded scan).
+            const size_t max_scan = std::min<size_t>(index.animators().size(), 64);
+            std::unordered_set<uint32_t> clip_hashes;
+            for (const auto &bc : decoded.bones)
+                clip_hashes.insert(bc.path_hash);
+
+            const AssetRecord *best_go = nullptr;
+            size_t best_score = 0;
+            for (size_t i = 0; i < max_scan; ++i) {
+                const auto *anim_rec = index.animators()[i];
+                auto aobj = db.object(anim_rec->asset_id);
+                if (!aobj)
+                    continue;
+                PPtr<> go_ref = get_pptr_field((*aobj)->reader, "m_GameObject");
+                const auto *go = index.resolve(*anim_rec, (*aobj)->reader.file(), go_ref);
+                if (!go)
+                    continue;
+                auto rig = build_rig_from_go(index, *go, nullptr, decode_limit);
+                if (!rig || rig->scene.meshes.empty())
+                    continue;
+                size_t score = 0;
+                for (uint32_t h : clip_hashes)
+                    if (rig->hash_to_node.contains(h))
+                        ++score;
+                if (score > best_score) {
+                    best_score = score;
+                    best_go = go;
+                }
+            }
+
+            if (best_go && best_score >= 2) {
+                auto rig = take(build_rig_from_go(index, *best_go, nullptr, decode_limit));
+                auto anim = AnimationDecoder::bind_to_scene(decoded, rig.hash_to_node,
+                                                            rig.path_to_node,
+                                                            rig.blendshape_hash_map);
+                if (!anim.tracks.empty() || !anim.blend_shapes.empty())
+                    rig.scene.animations.push_back(std::move(anim));
+                rig.scene.name = decoded.name;
+                return std::move(rig.scene);
+            }
+
+            // Fallback: synthesize skeleton nodes directly from the AnimationClip tracks.
+            mesh::FbxScene scene;
+            scene.name = decoded.name;
+            mesh::FbxNode root;
+            root.name = "Root";
+            root.parent = -1;
+            scene.nodes.push_back(std::move(root));
+            std::unordered_map<uint32_t, int> hmap;
+            std::unordered_map<std::string, int> pmap;
+            for (const auto &bc : decoded.bones) {
+                mesh::FbxNode bone;
+                bone.name = bc.path.empty() ? ("Bone_" + std::to_string(bc.path_hash)) : bc.path;
+                bone.parent = 0;
+                bone.is_bone = true;
+                const int idx = static_cast<int>(scene.nodes.size());
+                scene.nodes.push_back(std::move(bone));
+                hmap[bc.path_hash] = idx;
+                if (!bc.path.empty())
+                    pmap[bc.path] = idx;
+            }
+            auto anim = AnimationDecoder::bind_to_scene(decoded, hmap, pmap, {});
+            if (!anim.tracks.empty())
+                scene.animations.push_back(std::move(anim));
+            return scene;
+        }
+
         const AssetRecord *target = &record;
         const AssetRecord *single_smr = nullptr;
         if (record.class_id == 43) {
@@ -405,7 +772,6 @@ core::Result<mesh::FbxScene> ModelBuilder::build(ModelIndex &index, const AssetR
             }
         }
 
-        // Resolve root GameObject from Animator (95), SkinnedMeshRenderer (137), or GameObject (1).
         const AssetRecord *start_go = nullptr;
         if (target->class_id == 1) {
             start_go = target;
@@ -419,195 +785,47 @@ core::Result<mesh::FbxScene> ModelBuilder::build(ModelIndex &index, const AssetR
             throw Error{ErrorCode::NotSupported, "Unsupported asset type for rigged FBX export"};
         }
 
-        // Find start Transform (4 = Transform, 224 = RectTransform).
-        auto find_transform = [&](const AssetRecord &go_rec) -> const AssetRecord * {
-            auto obj = db.object(go_rec.asset_id);
-            if (!obj)
-                return nullptr;
-            const auto &file = (*obj)->reader.file();
-            auto go = read_game_object((*obj)->reader, go_rec);
-            for (const auto &comp : go.components) {
-                const auto *crec = index.resolve(go_rec, file, comp);
-                if (crec && (crec->class_id == 4 || crec->class_id == 224))
-                    return crec;
-            }
-            return nullptr;
-        };
+        auto rig = take(build_rig_from_go(index, *start_go, single_smr, decode_limit));
+        require(!rig.scene.meshes.empty(), "GameObject has no mesh to export", ErrorCode::NotFound);
 
-        const AssetRecord *root_tr = find_transform(*start_go);
-        require(root_tr != nullptr, "GameObject has no Transform component", ErrorCode::NotFound);
-
-        // Walk up m_Father to the hierarchy root (cycle-guarded).
-        std::unordered_set<uint64_t> up_visited;
-        up_visited.insert(root_tr->asset_id);
-        for (;;) {
-            auto trobj = db.object(root_tr->asset_id);
-            if (!trobj)
-                break;
-            auto td = read_transform((*trobj)->reader);
-            const auto *parent = index.resolve(*root_tr, (*trobj)->reader.file(), td.father);
-            if (!parent || (parent->class_id != 4 && parent->class_id != 224) ||
-                !up_visited.insert(parent->asset_id).second)
-                break;
-            root_tr = parent;
-        }
-
-        mesh::FbxScene scene;
-        std::unordered_map<uint64_t, int> transform_to_node;
-        std::unordered_map<uint32_t, int> hash_to_node;
-        std::unordered_set<uint64_t> visited_tr;
-
-        struct NodeInfo {
-            int node_index;
-            const AssetRecord *go_rec;
-            std::string path;
-        };
-        std::vector<NodeInfo> traversed;
-
-        auto walk = [&](auto &&self, const AssetRecord &tr_rec, int parent_idx,
-                        const std::string &parent_path) -> void {
-            if (!visited_tr.insert(tr_rec.asset_id).second || scene.nodes.size() >= 16384)
-                return;
-            auto trobj = db.object(tr_rec.asset_id);
-            if (!trobj)
-                return;
-            const auto &tfile = (*trobj)->reader.file();
-            TransformData td = read_transform((*trobj)->reader);
-            const auto *go_rec = index.resolve(tr_rec, tfile, td.game_object);
-            std::string node_name = go_rec ? go_rec->name : std::string{};
-            if (go_rec && node_name.empty()) {
-                auto go_obj = db.object(go_rec->asset_id);
-                if (go_obj)
-                    node_name = read_game_object((*go_obj)->reader, *go_rec).name;
-            }
-            if (node_name.empty())
-                node_name = "Node_" + std::to_string(tr_rec.path_id);
-
-            mesh::FbxNode node;
-            node.name = node_name;
-            node.parent = parent_idx;
-            // Unity LH -> FBX RH conversion (matches ModelConverter.SetFrame)
-            node.translation = {-td.pos[0], td.pos[1], td.pos[2]};
-            node.rotation_deg =
-                mesh::FbxExporter::quat_to_euler_xyz_deg({td.rot[0], -td.rot[1], -td.rot[2], td.rot[3]});
-            node.scale = {td.scale[0], td.scale[1], td.scale[2]};
-
-            const int idx = static_cast<int>(scene.nodes.size());
-            scene.nodes.push_back(std::move(node));
-            transform_to_node[tr_rec.asset_id] = idx;
-
-            const std::string path =
-                parent_path.empty() ? (parent_idx < 0 ? "" : node_name) : (parent_path + "/" + node_name);
-            if (!path.empty())
-                hash_to_node.try_emplace(unity_crc32(path), idx);
-            hash_to_node.try_emplace(unity_crc32(node_name), idx);
-
-            if (go_rec)
-                traversed.push_back({idx, go_rec, path});
-
-            for (const auto &child_ref : td.children) {
-                const auto *child = index.resolve(tr_rec, tfile, child_ref);
-                if (child && (child->class_id == 4 || child->class_id == 224))
-                    self(self, *child, idx, path);
-            }
-        };
-
-        walk(walk, *root_tr, -1, "");
-        require(!scene.nodes.empty(), "Hierarchy produced no nodes");
-        scene.name = scene.nodes[0].name;
-
-        // Collect renderable meshes from traversed GameObjects.
-        for (const auto &info : traversed) {
-            if (!info.go_rec)
-                continue;
-            auto go_obj = db.object(info.go_rec->asset_id);
-            if (!go_obj)
-                continue;
-            const auto &gfile = (*go_obj)->reader.file();
-            auto go = read_game_object((*go_obj)->reader, *info.go_rec);
-
-            const AssetRecord *mesh_filter = nullptr;
-            const AssetRecord *mesh_renderer = nullptr;
-            for (const auto &comp_ref : go.components) {
-                const auto *crec = index.resolve(*info.go_rec, gfile, comp_ref);
-                if (!crec)
-                    continue;
-                if (crec->class_id == 137) {
-                    if (single_smr && crec->asset_id != single_smr->asset_id)
+        // Attach discovered AnimationClips (from AnimatorController / AnimatorOverrideController / Animation)
+        if (!single_smr) {
+            auto clips = rig.discovered_clips;
+            // Fallback: if no controller clips resolved and clip count is small, match by bone path hash.
+            if (clips.empty() && !index.animation_clips().empty() &&
+                index.animation_clips().size() <= 256) {
+                for (const auto *crec : index.animation_clips()) {
+                    auto cobj = db.object(crec->asset_id);
+                    if (!cobj)
                         continue;
-                    auto smr_obj = db.object(crec->asset_id);
-                    if (smr_obj) {
-                        build_mesh_binding(index, *crec, (*smr_obj)->reader, info.node_index, true,
-                                           transform_to_node, hash_to_node, scene.meshes,
-                                           decode_limit);
-                    }
-                } else if (crec->class_id == 33) {
-                    mesh_filter = crec;
-                } else if (crec->class_id == 23) {
-                    mesh_renderer = crec;
-                }
-            }
-            if (!single_smr && mesh_filter) {
-                auto mf_obj = db.object(mesh_filter->asset_id);
-                if (mf_obj) {
-                    PPtr<> mref = get_pptr_field((*mf_obj)->reader, "m_Mesh");
-                    const auto *mrec = index.resolve(*mesh_filter, (*mf_obj)->reader.file(), mref);
-                    if (mrec && mrec->class_id == 43) {
-                        if (mesh_renderer) {
-                            auto mr_obj = db.object(mesh_renderer->asset_id);
-                            if (mr_obj) {
-                                // Use MeshFilter's m_Mesh with MeshRenderer's m_Materials.
-                                auto mesh_obj = db.object(mrec->asset_id);
-                                if (mesh_obj) {
-                                    const auto *umesh = std::get_if<Mesh>(&(*mesh_obj)->value);
-                                    io::ByteBuffer streamed;
-                                    if (umesh && umesh->vertex_buffer.empty() && umesh->stream.size) {
-                                        if (auto st = db.stream(mrec->asset_id, umesh->stream)) {
-                                            if (auto buf =
-                                                    st->read_range(0, size_t(umesh->stream.size)))
-                                                streamed = std::move(*buf);
-                                        }
-                                    }
-                                    if (umesh) {
-                                        if (auto decoded = mesh::MeshDecoder::decode(
-                                                **mesh_obj, streamed, decode_limit)) {
-                                            if (decoded->name.empty())
-                                                decoded->name = mrec->name.empty()
-                                                                    ? info.go_rec->name
-                                                                    : mrec->name;
-                                            mesh::FbxMeshBinding binding;
-                                            binding.node_index = info.node_index;
-                                            auto mat_refs = read_pptr_array(
-                                                find_field((*mr_obj)->reader, "m_Materials", 1),
-                                                (*mr_obj)->reader.file());
-                                            binding.materials.reserve(decoded->primitives.size());
-                                            for (size_t i = 0; i < decoded->primitives.size(); ++i) {
-                                                if (i < mat_refs.size())
-                                                    binding.materials.push_back(material_name(
-                                                        index, *mesh_renderer,
-                                                        (*mr_obj)->reader.file(), mat_refs[i], i));
-                                                else
-                                                    binding.materials.push_back("Material_" +
-                                                                                std::to_string(i));
-                                            }
-                                            binding.mesh = std::move(*decoded);
-                                            scene.meshes.push_back(std::move(binding));
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            build_mesh_binding(index, *mesh_filter, (*mf_obj)->reader,
-                                               info.node_index, false, transform_to_node,
-                                               hash_to_node, scene.meshes, decode_limit);
+                    auto hashes = AnimationDecoder::extract_bone_hashes((*cobj)->reader);
+                    size_t hits = 0;
+                    for (uint32_t h : hashes) {
+                        if (rig.hash_to_node.contains(h) && ++hits >= 2) {
+                            clips.push_back(crec);
+                            break;
                         }
                     }
                 }
             }
+            for (const auto *crec : clips) {
+                auto cobj = db.object(crec->asset_id);
+                if (!cobj)
+                    continue;
+                auto decoded = AnimationDecoder::decode((*cobj)->reader);
+                if (!decoded || decoded->empty())
+                    continue;
+                if (decoded->name.empty())
+                    decoded->name = crec->name;
+                auto anim = AnimationDecoder::bind_to_scene(*decoded, rig.hash_to_node,
+                                                            rig.path_to_node,
+                                                            rig.blendshape_hash_map);
+                if (!anim.tracks.empty() || !anim.blend_shapes.empty())
+                    rig.scene.animations.push_back(std::move(anim));
+            }
         }
 
-        require(!scene.meshes.empty(), "GameObject has no mesh to export", ErrorCode::NotFound);
-        return scene;
+        return std::move(rig.scene);
     });
 }
 

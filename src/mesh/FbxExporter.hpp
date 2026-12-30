@@ -24,10 +24,42 @@ struct FbxMeshBinding {
     std::vector<std::string> materials; // per-primitive material names
 };
 
+struct FbxKeyframeVec3 {
+    double time = 0.0;
+    std::array<double, 3> value{0.0, 0.0, 0.0};
+};
+
+struct FbxKeyframeScalar {
+    double time = 0.0;
+    double value = 0.0;
+};
+
+struct FbxBoneTrack {
+    int node_index = -1;
+    std::vector<FbxKeyframeVec3> translations;
+    std::vector<FbxKeyframeVec3> rotations_deg;
+    std::vector<FbxKeyframeVec3> scales;
+};
+
+struct FbxBlendShapeTrack {
+    int mesh_index = -1;
+    std::string channel_name;
+    std::vector<FbxKeyframeScalar> weights;
+};
+
+struct FbxAnimationClip {
+    std::string name;
+    double sample_rate = 30.0;
+    double duration = 0.0;
+    std::vector<FbxBoneTrack> tracks;
+    std::vector<FbxBlendShapeTrack> blend_shapes;
+};
+
 struct FbxScene {
     std::string name;
     std::vector<FbxNode> nodes;
     std::vector<FbxMeshBinding> meshes;
+    std::vector<FbxAnimationClip> animations;
 };
 
 class FbxExporter {

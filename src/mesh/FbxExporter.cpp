@@ -19,6 +19,7 @@ using namespace unity::detail;
 namespace {
 
 constexpr uint32_t kFbxVersion = 7400;
+constexpr int64_t kFbxTimePerSecond = 46186158000LL;
 constexpr char kHeaderMagic[23] = {'K', 'a', 'y', 'd', 'a', 'r', 'a', ' ', 'F', 'B', 'X', ' ',
                                    'B', 'i', 'n', 'a', 'r', 'y', ' ', ' ', 0x00, 0x1a, 0x00};
 constexpr uint8_t kFooterId[16] = {0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66,
@@ -28,7 +29,18 @@ constexpr uint8_t kFooterMagic[16] = {0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 
 constexpr double kPi = std::numbers::pi_v<double>;
 constexpr double kRadToDeg = 180.0 / kPi;
 constexpr double kDegToRad = kPi / 180.0;
-constexpr size_t kMaxFbxBytes = 2147483647u; // uint32_t offset limit
+constexpr size_t kMaxFbxBytes = 2147483647u;
+
+inline int64_t to_fbx_time(double seconds) {
+    if (!std::isfinite(seconds))
+        return 0;
+    const double scaled = seconds * static_cast<double>(kFbxTimePerSecond);
+    if (scaled < -4.0e18)
+        return -4000000000000000000LL;
+    if (scaled > 4.0e18)
+        return 4000000000000000000LL;
+    return static_cast<int64_t>(std::llround(scaled));
+}
 
 inline std::array<double, 16> identity_matrix() {
     return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -52,9 +64,7 @@ inline bool is_finite_vec3(const std::array<double, 3> &v) {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
 }
 
-inline void append_u8(std::vector<uint8_t> &buf, uint8_t v) {
-    buf.push_back(v);
-}
+inline void append_u8(std::vector<uint8_t> &buf, uint8_t v) { buf.push_back(v); }
 
 inline void append_bytes(std::vector<uint8_t> &buf, const void *data, size_t n) {
     if (n == 0)
@@ -87,57 +97,39 @@ std::string fbx_obj_name(std::string_view name, std::string_view cls) {
     return out;
 }
 
+std::string sanitize_fbx_name(std::string_view name, std::string_view fallback) {
+    if (name.empty())
+        return std::string(fallback);
+    std::string out;
+    out.reserve(name.size());
+    for (char c : name) {
+        if (c == '\0' || c == '\x01')
+            continue;
+        out.push_back(c);
+    }
+    return out.empty() ? std::string(fallback) : out;
+}
+
 struct FbxProp {
     std::vector<uint8_t> data;
     uint32_t count = 0;
 
-    void i16(int16_t v) {
-        append_u8(data, 'Y');
-        append_le(data, v);
-        ++count;
-    }
-    void b(bool v) {
-        append_u8(data, 'C');
-        append_u8(data, v ? 1 : 0);
-        ++count;
-    }
-    void i32(int32_t v) {
-        append_u8(data, 'I');
-        append_le(data, v);
-        ++count;
-    }
-    void f32(float v) {
-        append_u8(data, 'F');
-        append_le(data, v);
-        ++count;
-    }
-    void f64(double v) {
-        append_u8(data, 'D');
-        append_le(data, v);
-        ++count;
-    }
-    void i64(int64_t v) {
-        append_u8(data, 'L');
-        append_le(data, v);
-        ++count;
-    }
+    void i16(int16_t v) { append_u8(data, 'Y'); append_le(data, v); ++count; }
+    void b(bool v) { append_u8(data, 'C'); append_u8(data, v ? 1 : 0); ++count; }
+    void i32(int32_t v) { append_u8(data, 'I'); append_le(data, v); ++count; }
+    void f32(float v) { append_u8(data, 'F'); append_le(data, v); ++count; }
+    void f64(double v) { append_u8(data, 'D'); append_le(data, v); ++count; }
+    void i64(int64_t v) { append_u8(data, 'L'); append_le(data, v); ++count; }
     void str(std::string_view s) {
         append_u8(data, 'S');
         append_le<uint32_t>(data, static_cast<uint32_t>(s.size()));
         append_bytes(data, s.data(), s.size());
         ++count;
     }
-    void raw(const void *p, size_t n) {
-        append_u8(data, 'R');
-        append_le<uint32_t>(data, static_cast<uint32_t>(n));
-        append_bytes(data, p, n);
-        ++count;
-    }
     template <class T> void array(char code, const std::vector<T> &values) {
         append_u8(data, static_cast<uint8_t>(code));
         const uint32_t n = static_cast<uint32_t>(values.size());
         append_le<uint32_t>(data, n);
-
         std::vector<uint8_t> raw_bytes(values.size() * sizeof(T));
         for (size_t i = 0; i < values.size(); ++i) {
             T v = values[i];
@@ -147,7 +139,6 @@ struct FbxProp {
                 std::reverse(tmp, tmp + sizeof(T));
             std::memcpy(raw_bytes.data() + i * sizeof(T), tmp, sizeof(T));
         }
-
         if (n >= 64) {
             std::span<const std::byte> view(
                 reinterpret_cast<const std::byte *>(raw_bytes.data()), raw_bytes.size());
@@ -179,7 +170,7 @@ struct BinaryWriter {
     size_t begin_node(std::string_view name, const FbxProp &props = {}) {
         require(name.size() <= 255, "FBX node name too long");
         const size_t pos = out.size();
-        append_le<uint32_t>(out, 0u); // end_offset placeholder
+        append_le<uint32_t>(out, 0u);
         append_le<uint32_t>(out, props.count);
         append_le<uint32_t>(out, static_cast<uint32_t>(props.data.size()));
         append_u8(out, static_cast<uint8_t>(name.size()));
@@ -202,71 +193,34 @@ struct BinaryWriter {
         const size_t pos = begin_node(name, props);
         end_node(pos, false);
     }
-
-    void leaf_i32(std::string_view name, int32_t v) {
-        FbxProp p;
-        p.i32(v);
-        leaf(name, p);
-    }
-    void leaf_i64(std::string_view name, int64_t v) {
-        FbxProp p;
-        p.i64(v);
-        leaf(name, p);
-    }
-    void leaf_f64(std::string_view name, double v) {
-        FbxProp p;
-        p.f64(v);
-        leaf(name, p);
-    }
-    void leaf_str(std::string_view name, std::string_view s) {
-        FbxProp p;
-        p.str(s);
-        leaf(name, p);
-    }
-    void leaf_d_array(std::string_view name, const std::vector<double> &v) {
-        FbxProp p;
-        p.array('d', v);
-        leaf(name, p);
-    }
-    void leaf_i_array(std::string_view name, const std::vector<int32_t> &v) {
-        FbxProp p;
-        p.array('i', v);
-        leaf(name, p);
-    }
+    void leaf_i32(std::string_view name, int32_t v) { FbxProp p; p.i32(v); leaf(name, p); }
+    void leaf_i64(std::string_view name, int64_t v) { FbxProp p; p.i64(v); leaf(name, p); }
+    void leaf_f64(std::string_view name, double v) { FbxProp p; p.f64(v); leaf(name, p); }
+    void leaf_str(std::string_view name, std::string_view s) { FbxProp p; p.str(s); leaf(name, p); }
+    void leaf_d_array(std::string_view name, const std::vector<double> &v) { FbxProp p; p.array('d', v); leaf(name, p); }
+    void leaf_f_array(std::string_view name, const std::vector<float> &v) { FbxProp p; p.array('f', v); leaf(name, p); }
+    void leaf_i_array(std::string_view name, const std::vector<int32_t> &v) { FbxProp p; p.array('i', v); leaf(name, p); }
+    void leaf_l_array(std::string_view name, const std::vector<int64_t> &v) { FbxProp p; p.array('l', v); leaf(name, p); }
 
     void p70_int(std::string_view name, std::string_view type, std::string_view label,
                  std::string_view flags, int32_t value) {
-        FbxProp p;
-        p.str(name);
-        p.str(type);
-        p.str(label);
-        p.str(flags);
-        p.i32(value);
+        FbxProp p; p.str(name); p.str(type); p.str(label); p.str(flags); p.i32(value);
         leaf("P", p);
     }
-    void p70_enum(std::string_view name, int32_t value) {
-        p70_int(name, "enum", "", "", value);
-    }
+    void p70_enum(std::string_view name, int32_t value) { p70_int(name, "enum", "", "", value); }
     void p70_double(std::string_view name, std::string_view type, std::string_view label,
                     std::string_view flags, double value) {
-        FbxProp p;
-        p.str(name);
-        p.str(type);
-        p.str(label);
-        p.str(flags);
-        p.f64(value);
+        FbxProp p; p.str(name); p.str(type); p.str(label); p.str(flags); p.f64(value);
+        leaf("P", p);
+    }
+    void p70_ktime(std::string_view name, int64_t value) {
+        FbxProp p; p.str(name); p.str("KTime"); p.str("Time"); p.str(""); p.i64(value);
         leaf("P", p);
     }
     void p70_vec3(std::string_view name, std::string_view type, std::string_view label,
                   std::string_view flags, std::array<double, 3> v) {
-        FbxProp p;
-        p.str(name);
-        p.str(type);
-        p.str(label);
-        p.str(flags);
-        p.f64(v[0]);
-        p.f64(v[1]);
-        p.f64(v[2]);
+        FbxProp p; p.str(name); p.str(type); p.str(label); p.str(flags);
+        p.f64(v[0]); p.f64(v[1]); p.f64(v[2]);
         leaf("P", p);
     }
 
@@ -288,18 +242,19 @@ struct BinaryWriter {
 };
 
 struct Connection {
-    int64_t child;
-    int64_t parent;
+    int64_t child = 0;
+    int64_t parent = 0;
+    std::string prop; // empty = "OO", non-empty = "OP"
 };
 
 struct MaterialDef {
-    int64_t id;
+    int64_t id = 0;
     std::string name;
 };
 
 struct BoneAttrDef {
-    int64_t id;
-    int64_t node_id;
+    int64_t id = 0;
+    int64_t node_id = 0;
     std::string name;
 };
 
@@ -337,21 +292,30 @@ struct PreparedMesh {
     std::vector<Morph> morphs;
 };
 
-std::string sanitize_fbx_name(std::string_view name, std::string_view fallback) {
-    if (name.empty())
-        return std::string(fallback);
-    std::string out;
-    out.reserve(name.size());
-    for (char c : name) {
-        if (c == '\0' || c == '\x01')
-            continue;
-        out.push_back(c);
-    }
-    return out.empty() ? std::string(fallback) : out;
-}
+struct PreparedAnimCurve {
+    int64_t id = 0;
+    double default_value = 0.0;
+    std::vector<int64_t> times;
+    std::vector<float> values;
+};
+
+struct PreparedCurveNode {
+    int64_t id = 0;
+    std::string name; // "T", "R", "S", or "DeformPercent"
+    std::vector<std::pair<std::string, double>> props;
+    std::vector<PreparedAnimCurve> curves;
+};
+
+struct PreparedAnimStack {
+    int64_t stack_id = 0;
+    int64_t layer_id = 0;
+    std::string name;
+    int64_t stop_time = 0;
+    std::vector<PreparedCurveNode> curve_nodes;
+};
 
 void compute_world_matrices(std::vector<FbxNode> &nodes) {
-    std::vector<uint8_t> state(nodes.size(), 0); // 0=unvisited, 1=visiting, 2=done
+    std::vector<uint8_t> state(nodes.size(), 0);
     auto eval = [&](auto &&self, size_t idx) -> std::array<double, 16> {
         if (state[idx] == 2)
             return nodes[idx].world_matrix;
@@ -395,7 +359,7 @@ void write_header_extension(BinaryWriter &w) {
     w.end_node(ext, true);
 }
 
-void write_global_settings(BinaryWriter &w) {
+void write_global_settings(BinaryWriter &w, bool is_60fps) {
     const size_t gs = w.begin_node("GlobalSettings");
     w.leaf_i32("Version", 1000);
     {
@@ -410,13 +374,14 @@ void write_global_settings(BinaryWriter &w) {
         w.p70_int("OriginalUpAxisSign", "int", "Integer", "", 1);
         w.p70_double("UnitScaleFactor", "double", "Number", "", 100.0);
         w.p70_double("OriginalUnitScaleFactor", "double", "Number", "", 100.0);
-        w.p70_enum("TimeMode", 6); // eFrames30
+        w.p70_enum("TimeMode", is_60fps ? 10 : 6); // 10=eFrames60, 6=eFrames30
         w.end_node(p70, true);
     }
     w.end_node(gs, true);
 }
 
-void write_documents(BinaryWriter &w, int64_t doc_id, std::string_view name) {
+void write_documents(BinaryWriter &w, int64_t doc_id, std::string_view name,
+                     std::string_view active_anim_stack) {
     const size_t docs = w.begin_node("Documents");
     w.leaf_i32("Count", 1);
     {
@@ -428,17 +393,11 @@ void write_documents(BinaryWriter &w, int64_t doc_id, std::string_view name) {
         {
             const size_t p70 = w.begin_node("Properties70");
             FbxProp src;
-            src.str("SourceObject");
-            src.str("object");
-            src.str("");
-            src.str("");
+            src.str("SourceObject"); src.str("object"); src.str(""); src.str("");
             w.leaf("P", src);
             FbxProp anim;
-            anim.str("ActiveAnimStackName");
-            anim.str("KString");
-            anim.str("");
-            anim.str("");
-            anim.str("");
+            anim.str("ActiveAnimStackName"); anim.str("KString"); anim.str(""); anim.str("");
+            anim.str(active_anim_stack);
             w.leaf("P", anim);
             w.end_node(p70, true);
         }
@@ -458,6 +417,40 @@ void write_definition_entry(BinaryWriter &w, std::string_view type, int32_t coun
     w.end_node(ot, true);
 }
 
+std::vector<FbxKeyframeVec3> sort_dedup_vec3(std::vector<FbxKeyframeVec3> keys) {
+    std::stable_sort(keys.begin(), keys.end(),
+                     [](const auto &a, const auto &b) { return a.time < b.time; });
+    std::vector<FbxKeyframeVec3> out;
+    out.reserve(keys.size());
+    for (const auto &k : keys) {
+        if (!std::isfinite(k.time) || !is_finite_vec3(k.value))
+            continue;
+        const int64_t t = to_fbx_time(k.time);
+        if (!out.empty() && to_fbx_time(out.back().time) == t)
+            out.back() = k;
+        else
+            out.push_back(k);
+    }
+    return out;
+}
+
+std::vector<FbxKeyframeScalar> sort_dedup_scalar(std::vector<FbxKeyframeScalar> keys) {
+    std::stable_sort(keys.begin(), keys.end(),
+                     [](const auto &a, const auto &b) { return a.time < b.time; });
+    std::vector<FbxKeyframeScalar> out;
+    out.reserve(keys.size());
+    for (const auto &k : keys) {
+        if (!std::isfinite(k.time) || !std::isfinite(k.value))
+            continue;
+        const int64_t t = to_fbx_time(k.time);
+        if (!out.empty() && to_fbx_time(out.back().time) == t)
+            out.back() = k;
+        else
+            out.push_back(k);
+    }
+    return out;
+}
+
 } // namespace
 
 std::array<double, 3> FbxExporter::quat_to_euler_xyz_deg(std::array<double, 4> xyzw) {
@@ -465,12 +458,8 @@ std::array<double, 3> FbxExporter::quat_to_euler_xyz_deg(std::array<double, 4> x
     const double n = std::sqrt(x * x + y * y + z * z + w * w);
     if (!std::isfinite(n) || n < 1e-12)
         return {0.0, 0.0, 0.0};
-    x /= n;
-    y /= n;
-    z /= n;
-    w /= n;
+    x /= n; y /= n; z /= n; w /= n;
 
-    // R = Rz(rz) * Ry(ry) * Rx(rx)
     const double r00 = 1.0 - 2.0 * (y * y + z * z);
     const double r10 = 2.0 * (x * y + z * w);
     const double r20 = 2.0 * (x * z - y * w);
@@ -502,18 +491,9 @@ std::array<double, 16> FbxExporter::trs_to_matrix(std::array<double, 3> t,
     const double cy = std::cos(ry), sy = std::sin(ry);
     const double cz = std::cos(rz), sz = std::sin(rz);
 
-    // R = Rz(rz) * Ry(ry) * Rx(rx), column-major
-    const double r00 = cz * cy;
-    const double r10 = sz * cy;
-    const double r20 = -sy;
-
-    const double r01 = cz * sy * sx - sz * cx;
-    const double r11 = sz * sy * sx + cz * cx;
-    const double r21 = cy * sx;
-
-    const double r02 = cz * sy * cx + sz * sx;
-    const double r12 = sz * sy * cx - cz * sx;
-    const double r22 = cy * cx;
+    const double r00 = cz * cy, r10 = sz * cy, r20 = -sy;
+    const double r01 = cz * sy * sx - sz * cx, r11 = sz * sy * sx + cz * cx, r21 = cy * sx;
+    const double r02 = cz * sy * cx + sz * sx, r12 = sz * sy * cx - cz * sx, r22 = cy * cx;
 
     return {r00 * s[0], r10 * s[0], r20 * s[0], 0.0,
             r01 * s[1], r11 * s[1], r21 * s[1], 0.0,
@@ -578,12 +558,9 @@ void FbxExporter::decompose_trs(const std::array<double, 16> &m, std::array<doub
     double sx = len3(m[0], m[1], m[2]);
     double sy = len3(m[4], m[5], m[6]);
     double sz = len3(m[8], m[9], m[10]);
-    if (sx < 1e-12)
-        sx = 1.0;
-    if (sy < 1e-12)
-        sy = 1.0;
-    if (sz < 1e-12)
-        sz = 1.0;
+    if (sx < 1e-12) sx = 1.0;
+    if (sy < 1e-12) sy = 1.0;
+    if (sz < 1e-12) sz = 1.0;
 
     double r00 = m[0] / sx, r10 = m[1] / sx, r20 = m[2] / sx;
     double r01 = m[4] / sy, r11 = m[5] / sy, r21 = m[6] / sy;
@@ -592,10 +569,7 @@ void FbxExporter::decompose_trs(const std::array<double, 16> &m, std::array<doub
     const double det = r00 * (r11 * r22 - r12 * r21) - r01 * (r10 * r22 - r12 * r20) +
                        r02 * (r10 * r21 - r11 * r20);
     if (det < 0.0) {
-        sx = -sx;
-        r00 = -r00;
-        r10 = -r10;
-        r20 = -r20;
+        sx = -sx; r00 = -r00; r10 = -r10; r20 = -r20;
     }
     s = {sx, sy, sz};
 
@@ -616,13 +590,9 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_mesh(const DecodedMesh &m
     return checked([&] {
         FbxScene scene;
         scene.name = mesh.name.empty() ? "Mesh" : mesh.name;
-
         FbxNode mesh_node;
         mesh_node.name = scene.name;
-        mesh_node.parent = -1;
-        mesh_node.is_bone = false;
         scene.nodes.push_back(std::move(mesh_node));
-
         FbxMeshBinding binding;
         binding.node_index = 0;
         binding.mesh = mesh;
@@ -636,7 +606,6 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_mesh(const DecodedMesh &m
                 }
                 FbxNode joint;
                 joint.name = "Joint_" + std::to_string(b);
-                joint.parent = -1;
                 joint.is_bone = true;
                 decompose_trs(*inv, joint.translation, joint.rotation_deg, joint.scale);
                 joint.world_matrix = *inv;
@@ -651,16 +620,15 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_mesh(const DecodedMesh &m
 
 core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &input_scene) {
     return checked([&] {
-        require(!input_scene.meshes.empty(), "FBX scene has no meshes");
+        require(!input_scene.meshes.empty() ||
+                    (!input_scene.nodes.empty() && !input_scene.animations.empty()),
+                "FBX scene has no meshes or animations");
 
         std::vector<FbxNode> nodes = input_scene.nodes;
         for (auto &n : nodes) {
-            if (!is_finite_vec3(n.translation))
-                n.translation = {0.0, 0.0, 0.0};
-            if (!is_finite_vec3(n.rotation_deg))
-                n.rotation_deg = {0.0, 0.0, 0.0};
-            if (!is_finite_vec3(n.scale))
-                n.scale = {1.0, 1.0, 1.0};
+            if (!is_finite_vec3(n.translation)) n.translation = {0.0, 0.0, 0.0};
+            if (!is_finite_vec3(n.rotation_deg)) n.rotation_deg = {0.0, 0.0, 0.0};
+            if (!is_finite_vec3(n.scale)) n.scale = {1.0, 1.0, 1.0};
         }
 
         std::vector<int> mesh_node_indices;
@@ -677,8 +645,6 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
             if (node_idx < 0 || static_cast<size_t>(node_idx) >= nodes.size()) {
                 FbxNode mn;
                 mn.name = m.name.empty() ? ("Mesh_" + std::to_string(mi)) : m.name;
-                mn.parent = -1;
-                mn.is_bone = false;
                 node_idx = static_cast<int>(nodes.size());
                 nodes.push_back(std::move(mn));
             }
@@ -712,12 +678,12 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                  static_cast<size_t>(nodes[i].parent) != i)
                     ? node_ids[size_t(nodes[i].parent)]
                     : 0;
-            connections.push_back({node_ids[i], parent_id});
+            connections.push_back({node_ids[i], parent_id, {}});
             if (nodes[i].is_bone && !mesh_node_set.contains(static_cast<int>(i))) {
                 const int64_t attr_id = next_id++;
                 bone_attrs.push_back(
                     {attr_id, node_ids[i], sanitize_fbx_name(nodes[i].name, "Bone")});
-                connections.push_back({attr_id, node_ids[i]});
+                connections.push_back({attr_id, node_ids[i], {}});
             }
         }
 
@@ -737,6 +703,7 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
         int32_t total_deformers = 0;
         int32_t total_geometries = 0;
         std::unordered_map<int64_t, int64_t> mesh_node_geom;
+        std::unordered_map<std::string, int64_t> shape_channel_ids;
 
         for (size_t mi = 0; mi < input_scene.meshes.size(); ++mi) {
             const auto &binding = input_scene.meshes[mi];
@@ -747,7 +714,7 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
             pm.mesh = &m;
             pm.mesh_world = nodes[size_t(mesh_node_indices[mi])].world_matrix;
             mesh_node_geom[pm.node_id] = pm.geom_id;
-            connections.push_back({pm.geom_id, pm.node_id});
+            connections.push_back({pm.geom_id, pm.node_id, {}});
             ++total_geometries;
 
             const size_t prim_count = m.primitives.size();
@@ -762,7 +729,7 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                     mname = "Material_" + std::to_string(pi);
                 const int64_t mat_id = next_id++;
                 pm.materials.push_back({mat_id, sanitize_fbx_name(mname, "Material")});
-                connections.push_back({mat_id, pm.node_id});
+                connections.push_back({mat_id, pm.node_id, {}});
                 ++total_materials;
             }
 
@@ -826,8 +793,8 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                         node_ids.push_back(new_node_id);
                         pose_matrices[new_node_id] = link_matrix;
                         bone_attrs.push_back({attr_id, new_node_id, joint.name});
-                        connections.push_back({new_node_id, 0});
-                        connections.push_back({attr_id, new_node_id});
+                        connections.push_back({new_node_id, 0, {}});
+                        connections.push_back({attr_id, new_node_id, {}});
                         bnode_idx = static_cast<int>(nodes.size() - 1);
                         mapped[bi] = bnode_idx;
                     }
@@ -857,11 +824,11 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                 if (!pm.clusters.empty()) {
                     pm.skin_id = next_id++;
                     ++total_deformers;
-                    connections.push_back({pm.skin_id, pm.geom_id});
+                    connections.push_back({pm.skin_id, pm.geom_id, {}});
                     for (const auto &cl : pm.clusters) {
                         ++total_deformers;
-                        connections.push_back({cl.id, pm.skin_id});
-                        connections.push_back({cl.bone_node_id, cl.id});
+                        connections.push_back({cl.id, pm.skin_id, {}});
+                        connections.push_back({cl.bone_node_id, cl.id, {}});
                     }
                     add_pose_node(pm.node_id);
                 }
@@ -899,22 +866,146 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                         continue;
                     mp.channel_id = next_id++;
                     mp.shape_id = next_id++;
+                    shape_channel_ids[std::to_string(mi) + "|" + mp.name] = mp.channel_id;
                     pm.morphs.push_back(std::move(mp));
                 }
                 if (!pm.morphs.empty()) {
                     pm.blend_shape_id = next_id++;
                     ++total_deformers;
-                    connections.push_back({pm.blend_shape_id, pm.geom_id});
+                    connections.push_back({pm.blend_shape_id, pm.geom_id, {}});
                     for (const auto &mp : pm.morphs) {
                         ++total_deformers;
                         ++total_geometries;
-                        connections.push_back({mp.channel_id, pm.blend_shape_id});
-                        connections.push_back({mp.shape_id, mp.channel_id});
+                        connections.push_back({mp.channel_id, pm.blend_shape_id, {}});
+                        connections.push_back({mp.shape_id, mp.channel_id, {}});
                     }
                 }
             }
 
             prepared.push_back(std::move(pm));
+        }
+
+        // Prepare AnimationStacks / Layers / CurveNodes / Curves
+        std::vector<PreparedAnimStack> anim_stacks;
+        std::unordered_set<std::string> used_stack_names;
+        int32_t total_curve_nodes = 0;
+        int32_t total_curves = 0;
+        bool is_60fps = false;
+
+        if (!input_scene.animations.empty()) {
+            is_60fps = input_scene.animations.front().sample_rate >= 55.0;
+            anim_stacks.reserve(input_scene.animations.size());
+            for (size_t ci = 0; ci < input_scene.animations.size(); ++ci) {
+                const auto &clip = input_scene.animations[ci];
+                std::string sname = sanitize_fbx_name(clip.name, "Take_" + std::to_string(ci));
+                if (!used_stack_names.insert(sname).second) {
+                    for (size_t suffix = 1;; ++suffix) {
+                        std::string candidate = sname + "_" + std::to_string(suffix);
+                        if (used_stack_names.insert(candidate).second) {
+                            sname = std::move(candidate);
+                            break;
+                        }
+                    }
+                }
+
+                PreparedAnimStack st;
+                st.stack_id = next_id++;
+                st.layer_id = next_id++;
+                st.name = std::move(sname);
+                double max_t = std::max(0.0, std::isfinite(clip.duration) ? clip.duration : 0.0);
+
+                auto add_vec3_channel = [&](int node_idx, const char *node_name,
+                                            const char *target_prop,
+                                            const std::array<double, 3> &rest,
+                                            const std::vector<FbxKeyframeVec3> &raw_keys) {
+                    if (raw_keys.empty() || node_idx < 0 ||
+                        static_cast<size_t>(node_idx) >= node_ids.size())
+                        return;
+                    auto keys = sort_dedup_vec3(raw_keys);
+                    if (keys.empty())
+                        return;
+                    max_t = std::max(max_t, keys.back().time);
+
+                    PreparedCurveNode cn;
+                    cn.id = next_id++;
+                    cn.name = node_name;
+                    cn.props = {{"d|X", rest[0]}, {"d|Y", rest[1]}, {"d|Z", rest[2]}};
+                    static constexpr const char *kAxisProps[3] = {"d|X", "d|Y", "d|Z"};
+
+                    connections.push_back({cn.id, st.layer_id, {}});
+                    connections.push_back({cn.id, node_ids[size_t(node_idx)], target_prop});
+                    ++total_curve_nodes;
+
+                    cn.curves.resize(3);
+                    for (size_t axis = 0; axis < 3; ++axis) {
+                        auto &cv = cn.curves[axis];
+                        cv.id = next_id++;
+                        cv.default_value = rest[axis];
+                        cv.times.reserve(keys.size());
+                        cv.values.reserve(keys.size());
+                        for (const auto &k : keys) {
+                            cv.times.push_back(to_fbx_time(k.time));
+                            cv.values.push_back(static_cast<float>(k.value[axis]));
+                        }
+                        connections.push_back({cv.id, cn.id, kAxisProps[axis]});
+                        ++total_curves;
+                    }
+                    st.curve_nodes.push_back(std::move(cn));
+                };
+
+                for (const auto &tr : clip.tracks) {
+                    if (tr.node_index < 0 || static_cast<size_t>(tr.node_index) >= nodes.size())
+                        continue;
+                    const auto &rest = nodes[size_t(tr.node_index)];
+                    add_vec3_channel(tr.node_index, "T", "Lcl Translation", rest.translation,
+                                     tr.translations);
+                    add_vec3_channel(tr.node_index, "R", "Lcl Rotation", rest.rotation_deg,
+                                     tr.rotations_deg);
+                    add_vec3_channel(tr.node_index, "S", "Lcl Scaling", rest.scale, tr.scales);
+                }
+
+                for (const auto &bs : clip.blend_shapes) {
+                    if (bs.weights.empty() || bs.mesh_index < 0)
+                        continue;
+                    auto it = shape_channel_ids.find(
+                        std::to_string(bs.mesh_index) + "|" +
+                        sanitize_fbx_name(bs.channel_name, "Shape"));
+                    if (it == shape_channel_ids.end())
+                        continue;
+                    auto keys = sort_dedup_scalar(bs.weights);
+                    if (keys.empty())
+                        continue;
+                    max_t = std::max(max_t, keys.back().time);
+
+                    PreparedCurveNode cn;
+                    cn.id = next_id++;
+                    cn.name = "DeformPercent";
+                    cn.props = {{"d|DeformPercent", 0.0}};
+                    connections.push_back({cn.id, st.layer_id, {}});
+                    connections.push_back({cn.id, it->second, "DeformPercent"});
+                    ++total_curve_nodes;
+
+                    PreparedAnimCurve cv;
+                    cv.id = next_id++;
+                    cv.default_value = 0.0;
+                    cv.times.reserve(keys.size());
+                    cv.values.reserve(keys.size());
+                    for (const auto &k : keys) {
+                        cv.times.push_back(to_fbx_time(k.time));
+                        cv.values.push_back(static_cast<float>(k.value));
+                    }
+                    connections.push_back({cv.id, cn.id, "d|DeformPercent"});
+                    ++total_curves;
+                    cn.curves.push_back(std::move(cv));
+                    st.curve_nodes.push_back(std::move(cn));
+                }
+
+                if (st.curve_nodes.empty())
+                    continue;
+                st.stop_time = to_fbx_time(max_t);
+                connections.push_back({st.layer_id, st.stack_id, {}});
+                anim_stacks.push_back(std::move(st));
+            }
         }
 
         for (size_t i = 0; i < nodes.size(); ++i)
@@ -926,8 +1017,9 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
 
         BinaryWriter w;
         write_header_extension(w);
-        write_global_settings(w);
-        write_documents(w, doc_id, sanitize_fbx_name(input_scene.name, "Scene"));
+        write_global_settings(w, is_60fps);
+        write_documents(w, doc_id, sanitize_fbx_name(input_scene.name, "Scene"),
+                        anim_stacks.empty() ? std::string_view{} : anim_stacks.front().name);
 
         {
             const size_t refs = w.begin_node("References");
@@ -937,9 +1029,11 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
         {
             const size_t defs = w.begin_node("Definitions");
             w.leaf_i32("Version", 100);
+            const int32_t anim_count = static_cast<int32_t>(anim_stacks.size());
             const int32_t total_objs = 1 + static_cast<int32_t>(nodes.size()) +
                                        static_cast<int32_t>(bone_attrs.size()) + total_geometries +
-                                       total_materials + total_deformers + (has_pose ? 1 : 0);
+                                       total_materials + total_deformers + (has_pose ? 1 : 0) +
+                                       anim_count * 2 + total_curve_nodes + total_curves;
             w.leaf_i32("Count", total_objs);
             write_definition_entry(w, "GlobalSettings", 1);
             write_definition_entry(w, "NodeAttribute", static_cast<int32_t>(bone_attrs.size()));
@@ -948,6 +1042,10 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
             write_definition_entry(w, "Material", total_materials);
             write_definition_entry(w, "Deformer", total_deformers);
             write_definition_entry(w, "Pose", has_pose ? 1 : 0);
+            write_definition_entry(w, "AnimationStack", anim_count);
+            write_definition_entry(w, "AnimationLayer", anim_count);
+            write_definition_entry(w, "AnimationCurveNode", total_curve_nodes);
+            write_definition_entry(w, "AnimationCurve", total_curves);
             w.end_node(defs, true);
         }
 
@@ -982,8 +1080,8 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                 w.leaf_i32("Version", 232);
                 {
                     const size_t p70 = w.begin_node("Properties70");
-                    w.p70_enum("RotationOrder", 0); // eOrderXYZ
-                    w.p70_enum("InheritType", 1);   // eInheritRrSs
+                    w.p70_enum("RotationOrder", 0);
+                    w.p70_enum("InheritType", 1);
                     w.p70_vec3("Lcl Translation", "Lcl Translation", "", "A", n.translation);
                     w.p70_vec3("Lcl Rotation", "Lcl Rotation", "", "A", n.rotation_deg);
                     w.p70_vec3("Lcl Scaling", "Lcl Scaling", "", "A", n.scale);
@@ -1008,28 +1106,22 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                     std::vector<double> verts;
                     verts.reserve(vcount * 3);
                     for (const auto &p : m.positions) {
-                        verts.push_back(p[0]);
-                        verts.push_back(p[1]);
-                        verts.push_back(p[2]);
+                        verts.push_back(p[0]); verts.push_back(p[1]); verts.push_back(p[2]);
                     }
                     w.leaf_d_array("Vertices", verts);
                     w.leaf_i_array("PolygonVertexIndex", pm.tri_indices);
 
                     const bool has_normals = m.normals.size() == vcount;
                     if (has_normals) {
-                        FbxProp lp;
-                        lp.i32(0);
+                        FbxProp lp; lp.i32(0);
                         const size_t ln = w.begin_node("LayerElementNormal", lp);
                         w.leaf_i32("Version", 101);
                         w.leaf_str("Name", "");
                         w.leaf_str("MappingInformationType", "ByVertice");
                         w.leaf_str("ReferenceInformationType", "Direct");
-                        std::vector<double> norms;
-                        norms.reserve(vcount * 3);
+                        std::vector<double> norms; norms.reserve(vcount * 3);
                         for (const auto &nv : m.normals) {
-                            norms.push_back(nv[0]);
-                            norms.push_back(nv[1]);
-                            norms.push_back(nv[2]);
+                            norms.push_back(nv[0]); norms.push_back(nv[1]); norms.push_back(nv[2]);
                         }
                         w.leaf_d_array("Normals", norms);
                         w.end_node(ln, true);
@@ -1037,19 +1129,15 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
 
                     const bool has_tangents = m.tangents.size() == vcount;
                     if (has_tangents) {
-                        FbxProp lp;
-                        lp.i32(0);
+                        FbxProp lp; lp.i32(0);
                         const size_t lt = w.begin_node("LayerElementTangent", lp);
                         w.leaf_i32("Version", 101);
                         w.leaf_str("Name", "");
                         w.leaf_str("MappingInformationType", "ByVertice");
                         w.leaf_str("ReferenceInformationType", "Direct");
-                        std::vector<double> tans;
-                        tans.reserve(vcount * 3);
+                        std::vector<double> tans; tans.reserve(vcount * 3);
                         for (const auto &tv : m.tangents) {
-                            tans.push_back(tv[0]);
-                            tans.push_back(tv[1]);
-                            tans.push_back(tv[2]);
+                            tans.push_back(tv[0]); tans.push_back(tv[1]); tans.push_back(tv[2]);
                         }
                         w.leaf_d_array("Tangents", tans);
                         w.end_node(lt, true);
@@ -1057,20 +1145,16 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
 
                     const bool has_colors = m.colors.size() == vcount;
                     if (has_colors) {
-                        FbxProp lp;
-                        lp.i32(0);
+                        FbxProp lp; lp.i32(0);
                         const size_t lc = w.begin_node("LayerElementColor", lp);
                         w.leaf_i32("Version", 101);
                         w.leaf_str("Name", "VertexColor");
                         w.leaf_str("MappingInformationType", "ByVertice");
                         w.leaf_str("ReferenceInformationType", "Direct");
-                        std::vector<double> cols;
-                        cols.reserve(vcount * 4);
+                        std::vector<double> cols; cols.reserve(vcount * 4);
                         for (const auto &cv : m.colors) {
-                            cols.push_back(cv[0]);
-                            cols.push_back(cv[1]);
-                            cols.push_back(cv[2]);
-                            cols.push_back(cv[3]);
+                            cols.push_back(cv[0]); cols.push_back(cv[1]);
+                            cols.push_back(cv[2]); cols.push_back(cv[3]);
                         }
                         w.leaf_d_array("Colors", cols);
                         w.end_node(lc, true);
@@ -1081,15 +1165,13 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                         if (m.uv[size_t(u)].size() != vcount)
                             continue;
                         uv_slots.push_back(u);
-                        FbxProp lp;
-                        lp.i32(u);
+                        FbxProp lp; lp.i32(u);
                         const size_t lu = w.begin_node("LayerElementUV", lp);
                         w.leaf_i32("Version", 101);
                         w.leaf_str("Name", "UV" + std::to_string(u));
                         w.leaf_str("MappingInformationType", "ByVertice");
                         w.leaf_str("ReferenceInformationType", "Direct");
-                        std::vector<double> uvs;
-                        uvs.reserve(vcount * 2);
+                        std::vector<double> uvs; uvs.reserve(vcount * 2);
                         for (const auto &uv : m.uv[size_t(u)]) {
                             uvs.push_back(uv[0]);
                             uvs.push_back(1.0 - uv[1]);
@@ -1099,8 +1181,7 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                     }
 
                     if (!pm.materials.empty()) {
-                        FbxProp lp;
-                        lp.i32(0);
+                        FbxProp lp; lp.i32(0);
                         const size_t lm = w.begin_node("LayerElementMaterial", lp);
                         w.leaf_i32("Version", 101);
                         w.leaf_str("Name", "");
@@ -1116,22 +1197,15 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                         w.leaf_i32("TypedIndex", index);
                         w.end_node(le, true);
                     };
-                    FbxProp layer0_p;
-                    layer0_p.i32(0);
+                    FbxProp layer0_p; layer0_p.i32(0);
                     const size_t layer0 = w.begin_node("Layer", layer0_p);
                     w.leaf_i32("Version", 100);
-                    if (has_normals)
-                        write_layer_elem("LayerElementNormal", 0);
-                    if (has_tangents)
-                        write_layer_elem("LayerElementTangent", 0);
-                    if (has_colors)
-                        write_layer_elem("LayerElementColor", 0);
-                    for (int32_t u : uv_slots)
-                        write_layer_elem("LayerElementUV", u);
-                    if (!pm.materials.empty())
-                        write_layer_elem("LayerElementMaterial", 0);
+                    if (has_normals) write_layer_elem("LayerElementNormal", 0);
+                    if (has_tangents) write_layer_elem("LayerElementTangent", 0);
+                    if (has_colors) write_layer_elem("LayerElementColor", 0);
+                    for (int32_t u : uv_slots) write_layer_elem("LayerElementUV", u);
+                    if (!pm.materials.empty()) write_layer_elem("LayerElementMaterial", 0);
                     w.end_node(layer0, true);
-
                     w.end_node(geom, true);
                 }
 
@@ -1169,16 +1243,15 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                         cp.str("Cluster");
                         const size_t cn = w.begin_node("Deformer", cp);
                         w.leaf_i32("Version", 100);
-                        FbxProp ud;
-                        ud.str("");
-                        ud.str("");
+                        FbxProp ud; ud.str(""); ud.str("");
                         w.leaf("UserData", ud);
                         w.leaf_i_array("Indexes", cl.indexes);
                         w.leaf_d_array("Weights", cl.weights);
-                        std::vector<double> tm(cl.transform.begin(), cl.transform.end());
-                        std::vector<double> tl(cl.transform_link.begin(), cl.transform_link.end());
-                        w.leaf_d_array("Transform", tm);
-                        w.leaf_d_array("TransformLink", tl);
+                        w.leaf_d_array("Transform",
+                                       std::vector<double>(cl.transform.begin(), cl.transform.end()));
+                        w.leaf_d_array("TransformLink",
+                                       std::vector<double>(cl.transform_link.begin(),
+                                                           cl.transform_link.end()));
                         w.end_node(cn, true);
                     }
                 }
@@ -1231,11 +1304,66 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                     const size_t pnode = w.begin_node("PoseNode");
                     w.leaf_i64("Node", nid);
                     const auto &mat = pose_matrices.at(nid);
-                    std::vector<double> mv(mat.begin(), mat.end());
-                    w.leaf_d_array("Matrix", mv);
+                    w.leaf_d_array("Matrix", std::vector<double>(mat.begin(), mat.end()));
                     w.end_node(pnode, true);
                 }
                 w.end_node(pn, true);
+            }
+
+            for (const auto &st : anim_stacks) {
+                FbxProp sp;
+                sp.i64(st.stack_id);
+                sp.str(fbx_obj_name(st.name, "AnimStack"));
+                sp.str("");
+                const size_t sn = w.begin_node("AnimationStack", sp);
+                {
+                    const size_t p70 = w.begin_node("Properties70");
+                    w.p70_ktime("LocalStart", 0);
+                    w.p70_ktime("LocalStop", st.stop_time);
+                    w.p70_ktime("ReferenceStart", 0);
+                    w.p70_ktime("ReferenceStop", st.stop_time);
+                    w.end_node(p70, true);
+                }
+                w.end_node(sn, true);
+
+                FbxProp lp;
+                lp.i64(st.layer_id);
+                lp.str(fbx_obj_name("BaseLayer", "AnimLayer"));
+                lp.str("");
+                const size_t ln = w.begin_node("AnimationLayer", lp);
+                w.end_node(ln, true);
+
+                for (const auto &cn : st.curve_nodes) {
+                    FbxProp cnp;
+                    cnp.i64(cn.id);
+                    cnp.str(fbx_obj_name(cn.name, "AnimCurveNode"));
+                    cnp.str("");
+                    const size_t cnn = w.begin_node("AnimationCurveNode", cnp);
+                    {
+                        const size_t p70 = w.begin_node("Properties70");
+                        for (const auto &[pname, pval] : cn.props)
+                            w.p70_double(pname, "Number", "", "A", pval);
+                        w.end_node(p70, true);
+                    }
+                    w.end_node(cnn, true);
+
+                    for (const auto &cv : cn.curves) {
+                        FbxProp cvp;
+                        cvp.i64(cv.id);
+                        cvp.str(fbx_obj_name("", "AnimCurve"));
+                        cvp.str("");
+                        const size_t cvn = w.begin_node("AnimationCurve", cvp);
+                        w.leaf_f64("Default", cv.default_value);
+                        w.leaf_i32("KeyVer", 4008);
+                        w.leaf_l_array("KeyTime", cv.times);
+                        w.leaf_f_array("KeyValueFloat", cv.values);
+                        w.leaf_i_array("KeyAttrFlags", {2}); // linear interpolation
+                        w.leaf_f_array("KeyAttrDataFloat", {0.0f, 0.0f, 0.0f, 0.0f});
+                        w.leaf_i_array("KeyAttrRefCount",
+                                       {static_cast<int32_t>(cv.times.size())});
+                        w.end_node(cvn, true);
+                    }
+                }
             }
 
             w.end_node(objs, true);
@@ -1245,9 +1373,16 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
             const size_t cons = w.begin_node("Connections");
             for (const auto &c : connections) {
                 FbxProp cp;
-                cp.str("OO");
-                cp.i64(c.child);
-                cp.i64(c.parent);
+                if (c.prop.empty()) {
+                    cp.str("OO");
+                    cp.i64(c.child);
+                    cp.i64(c.parent);
+                } else {
+                    cp.str("OP");
+                    cp.i64(c.child);
+                    cp.i64(c.parent);
+                    cp.str(c.prop);
+                }
                 w.leaf("C", cp);
             }
             w.end_node(cons, true);
