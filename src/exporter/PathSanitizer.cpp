@@ -10,6 +10,23 @@ std::string fold(std::string key) {
             c = char(c + 32);
     return key;
 }
+#ifdef __APPLE__
+fs::path normalize_system_root(const fs::path &p) {
+    auto it = p.begin();
+    if (it == p.end() || *it != "/")
+        return p;
+    ++it;
+    if (it == p.end())
+        return p;
+    const auto first = it->native();
+    if (first != "var" && first != "tmp" && first != "etc")
+        return p;
+    fs::path out = "/private";
+    for (; it != p.end(); ++it)
+        out /= *it;
+    return out;
+}
+#endif
 } // namespace
 std::string PathSanitizer::component(std::string_view s) {
     std::string name;
@@ -62,8 +79,13 @@ VoidResult DirectoryCache::ensure(const fs::path &p) {
             return;
         require(!p.empty() && p.native().find(fs::path::value_type{}) == p.native().npos,
                 "Invalid directory");
+#ifdef __APPLE__
+        const fs::path target = normalize_system_root(p);
+#else
+        const fs::path &target = p;
+#endif
         fs::path current;
-        for (const auto &part : p) {
+        for (const auto &part : target) {
             current /= part;
             require(!fs::is_symlink(fs::symlink_status(current)), "Refusing symlink in output path");
             if (!fs::exists(current))

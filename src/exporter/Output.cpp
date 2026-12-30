@@ -23,7 +23,29 @@ struct Descriptor {
             ::close(fd);
     }
 };
-int directory(const fs::path &path) {
+#ifdef __APPLE__
+fs::path normalize_system_root(const fs::path &p) {
+    auto it = p.begin();
+    if (it == p.end() || *it != "/")
+        return p;
+    ++it;
+    if (it == p.end())
+        return p;
+    const auto first = it->native();
+    if (first != "var" && first != "tmp" && first != "etc")
+        return p;
+    fs::path out = "/private";
+    for (; it != p.end(); ++it)
+        out /= *it;
+    return out;
+}
+#endif
+int directory(const fs::path &raw_path) {
+#ifdef __APPLE__
+    const fs::path path = normalize_system_root(raw_path);
+#else
+    const fs::path &path = raw_path;
+#endif
     Descriptor parent{open(path.is_absolute() ? "/" : ".", O_DIRECTORY | O_CLOEXEC | O_RDONLY)};
     for (const auto &part : path.relative_path()) {
         require(parent.fd >= 0, "Cannot open output directory", ErrorCode::IoError);
