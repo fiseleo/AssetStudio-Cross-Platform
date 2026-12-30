@@ -1,8 +1,11 @@
 #pragma once
+#include <concepts>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -50,7 +53,37 @@ public:
     std::size_t worker_count() const noexcept { return workers_.size(); }
     std::size_t queue_size() const;
 private:
+#if defined(__cpp_lib_move_only_function) && __cpp_lib_move_only_function >= 202110L
     using Task = std::move_only_function<void()>;
+#else
+    class Task {
+        struct Concept {
+            virtual ~Concept() = default;
+            virtual void invoke() = 0;
+        };
+        template<class F>
+        struct Model final : Concept {
+            F fn;
+            explicit Model(F f) : fn(std::move(f)) {}
+            void invoke() override { fn(); }
+        };
+        std::unique_ptr<Concept> impl_;
+    public:
+        Task() = default;
+        Task(std::nullptr_t) noexcept {}
+        template<class F>
+            requires(!std::same_as<std::remove_cvref_t<F>, Task>)
+        Task(F&& f) : impl_(std::make_unique<Model<std::decay_t<F>>>(std::forward<F>(f))) {}
+        Task(Task&&) noexcept = default;
+        Task& operator=(Task&&) noexcept = default;
+        Task& operator=(std::nullptr_t) noexcept {
+            impl_.reset();
+            return *this;
+        }
+        void operator()() { impl_->invoke(); }
+        explicit operator bool() const noexcept { return static_cast<bool>(impl_); }
+    };
+#endif
     void enqueue(Task task);
     void run();
     mutable std::mutex mutex_;

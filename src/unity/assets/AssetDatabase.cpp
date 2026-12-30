@@ -219,7 +219,11 @@ class Pattern {
             return;
         require(s.size() <= 512 && s.find('\0') == s.npos, "Invalid regex length");
 #ifdef _WIN32
-        pattern = std::regex(s, std::regex::extended | std::regex::nosubs);
+        try {
+            pattern = std::regex(s, std::regex::extended | std::regex::nosubs);
+        } catch (const std::regex_error &) {
+            throw Error{ErrorCode::InvalidArgument, "Invalid regular expression"};
+        }
 #else
         require(regcomp(&pattern, s.c_str(), REG_EXTENDED | REG_NOSUB) == 0, "Invalid regular expression",
                 ErrorCode::InvalidArgument);
