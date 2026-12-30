@@ -128,6 +128,69 @@ struct BitWriter {
 };
 
 // ---------------------------------------------------------------------------
+// Synthetic BC6H block helpers
+// ---------------------------------------------------------------------------
+
+void set_bc6h_bits(std::array<uint8_t, 16>& block, unsigned pos, uint32_t value, unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+        if ((value >> i) & 1u)
+            block[(pos + i) / 8] |= static_cast<uint8_t>(1u << ((pos + i) % 8));
+    }
+}
+
+struct Bc6hModeSpec {
+    uint32_t descriptor;
+    unsigned precision;
+    std::array<unsigned, 3> delta;
+};
+
+// Builds a block whose endpoints are all equal to the base values (zero deltas
+// and zero weights), with the mode's leading descriptor bits set correctly.
+std::array<uint8_t, 16> make_bc6h_block(const Bc6hModeSpec& spec,
+                                        std::array<uint32_t, 3> base) {
+    std::array<uint8_t, 16> block{};
+    set_bc6h_bits(block, 0, spec.descriptor, 5);
+    const unsigned low_bits = std::min(spec.precision, 10u);
+    for (unsigned c = 0; c < 3; ++c) {
+        const unsigned base_pos = 5 + c * 10;
+        const unsigned endpoint1_pos = 35 + c * 10;
+        set_bc6h_bits(block, base_pos, base[c], low_bits);
+        for (unsigned i = 10; i < spec.precision; ++i) {
+            const unsigned pos = endpoint1_pos + spec.delta[c] + spec.precision - 1 - i;
+            set_bc6h_bits(block, pos, (base[c] >> i) & 1u, 1);
+        }
+    }
+    return block;
+}
+
+int bc6h_sign_extend(int value, unsigned width) {
+    const int sign = 1 << (width - 1);
+    return (value ^ sign) - sign;
+}
+
+int bc6h_unquantize(int value, unsigned width, bool is_signed) {
+    if (width == 16 || value == 0) return value;
+    if (!is_signed) {
+        if (value == (1 << width) - 1) return 65535;
+        return ((value << 16) + 32768) >> width;
+    }
+    const int magnitude = value < 0 ? -value : value;
+    const int result = magnitude >= (1 << (width - 1)) - 1
+                           ? 32767
+                           : ((magnitude << 15) + 16384) >> (width - 1);
+    return value < 0 ? -result : result;
+}
+
+float bc6h_reference_float(uint32_t encoded, unsigned width, bool is_signed) {
+    int value = static_cast<int>(encoded);
+    if (is_signed) value = bc6h_sign_extend(value, width);
+    const int unquantized = bc6h_unquantize(value, width, is_signed);
+    const int scaled = unquantized * 31 / (is_signed ? 32 : 64);
+    const uint16_t half_bits = static_cast<uint16_t>(scaled < 0 ? 0x8000 | -scaled : scaled);
+    return core::half_to_float(half_bits);
+}
+
+// ---------------------------------------------------------------------------
 // CRC32 and PNG inspection
 // ---------------------------------------------------------------------------
 
@@ -594,6 +657,224 @@ TEST(TextureDecoderTest, DecodesBCnFormats) {
         auto truncated = texture::TextureDecoder::decode(f, 4, 4, byte_view(short_data), false);
         ASSERT_FALSE(truncated);
         EXPECT_EQ(truncated.error().code, ErrorCode::BoundsError);
+    }
+}
+
+TEST(TextureDecoderBC6HTest, DecodesTwoSubsetAndOneSubsetModesInBothApis) {
+    const std::array<Bc6hModeSpec, 8> modes{{
+        {0u, 10, {5, 5, 5}},    // mode 0, two-subset
+        {1u, 7, {6, 6, 6}},     // mode 1, two-subset
+        {2u, 11, {5, 4, 4}},    // mode 2, two-subset
+        {18u, 8, {6, 5, 5}},    // mode 6, two-subset
+        {3u, 10, {10, 10, 10}}, // mode 10, one-subset
+        {7u, 11, {9, 9, 9}},    // mode 11, one-subset
+        {11u, 12, {8, 8, 8}},   // mode 12, one-subset
+        {15u, 16, {4, 4, 4}},   // mode 13, one-subset
+    }};
+    for (const auto& spec : modes) {
+        const uint32_t max_value = (1u << spec.precision) - 1u;
+        const std::array<uint32_t, 3> base{{max_value / 8u, max_value / 4u, max_value / 2u}};
+        const auto block = make_bc6h_block(spec, base);
+        const Bytes data(block.begin(), block.end());
+        for (texture::TextureFormat format :
+             {texture::TextureFormat::BC6H, texture::TextureFormat::BC6H_SF16}) {
+            const bool is_signed = format == texture::TextureFormat::BC6H_SF16;
+            const std::array<float, 3> expected{{
+                bc6h_reference_float(base[0], spec.precision, is_signed),
+                bc6h_reference_float(base[1], spec.precision, is_signed),
+                bc6h_reference_float(base[2], spec.precision, is_signed),
+            }};
+            auto rgba = texture::TextureDecoder::decode(format, 4, 4, byte_view(data), false);
+            ASSERT_TRUE(rgba) << "descriptor " << spec.descriptor;
+            EXPECT_EQ(rgba->width, 4u);
+            EXPECT_EQ(rgba->height, 4u);
+            ASSERT_EQ(rgba->rgba.size(), 64u);
+            auto hdr = texture::TextureDecoder::decode_hdr(format, 4, 4, byte_view(data), false);
+            ASSERT_TRUE(hdr) << "descriptor " << spec.descriptor;
+            EXPECT_EQ(hdr->width, 4u);
+            EXPECT_EQ(hdr->height, 4u);
+            ASSERT_EQ(hdr->rgba.size(), 64u);
+            for (uint32_t i = 0; i < 16; ++i) {
+                const auto p = pixel_at(*rgba, i % 4, i / 4);
+                EXPECT_EQ(p[3], 255);
+                EXPECT_LE(p[0], p[1]);
+                EXPECT_LE(p[1], p[2]);
+                EXPECT_GT(p[2], 0);
+                EXPECT_FLOAT_EQ(hdr->rgba[i * 4 + 0], expected[0]) << "descriptor " << spec.descriptor;
+                EXPECT_FLOAT_EQ(hdr->rgba[i * 4 + 1], expected[1]) << "descriptor " << spec.descriptor;
+                EXPECT_FLOAT_EQ(hdr->rgba[i * 4 + 2], expected[2]) << "descriptor " << spec.descriptor;
+                EXPECT_EQ(hdr->rgba[i * 4 + 3], 1.0f);
+            }
+        }
+    }
+}
+
+TEST(TextureDecoderBC6HTest, ReservedModeReturnsSafeZeroOutput) {
+    const Bytes reserved(16, 0xFF); // prefix 11 with suffix >= 100 is reserved.
+    for (texture::TextureFormat format :
+         {texture::TextureFormat::BC6H, texture::TextureFormat::BC6H_SF16}) {
+        auto rgba = texture::TextureDecoder::decode(format, 4, 4, byte_view(reserved), false);
+        ASSERT_TRUE(rgba);
+        ASSERT_EQ(rgba->rgba.size(), 64u);
+        auto hdr = texture::TextureDecoder::decode_hdr(format, 4, 4, byte_view(reserved), false);
+        ASSERT_TRUE(hdr);
+        ASSERT_EQ(hdr->rgba.size(), 64u);
+        for (uint32_t i = 0; i < 16; ++i) {
+            EXPECT_EQ(pixel_at(*rgba, i % 4, i / 4), (std::array<uint8_t, 4>{0, 0, 0, 255}));
+            EXPECT_EQ(hdr->rgba[i * 4 + 0], 0.0f);
+            EXPECT_EQ(hdr->rgba[i * 4 + 1], 0.0f);
+            EXPECT_EQ(hdr->rgba[i * 4 + 2], 0.0f);
+            EXPECT_EQ(hdr->rgba[i * 4 + 3], 1.0f);
+        }
+    }
+}
+
+TEST(TextureDecoderBC6HTest, DecodesNonMultipleOfFourDimensions) {
+    const Bc6hModeSpec spec{7u, 11, {9, 9, 9}};
+    const std::array<uint32_t, 3> left_base{{256u, 512u, 1024u}};
+    const std::array<uint32_t, 3> right_base{{1024u, 512u, 256u}};
+    const auto left = make_bc6h_block(spec, left_base);
+    const auto right = make_bc6h_block(spec, right_base);
+    Bytes data(left.begin(), left.end());
+    data.insert(data.end(), right.begin(), right.end());
+
+    auto rgba = texture::TextureDecoder::decode(texture::TextureFormat::BC6H, 5, 3,
+                                                byte_view(data), false);
+    ASSERT_TRUE(rgba) << rgba.error().message;
+    EXPECT_EQ(rgba->width, 5u);
+    EXPECT_EQ(rgba->height, 3u);
+    ASSERT_EQ(rgba->rgba.size(), 5u * 3u * 4u);
+    auto hdr = texture::TextureDecoder::decode_hdr(texture::TextureFormat::BC6H, 5, 3,
+                                                   byte_view(data), false);
+    ASSERT_TRUE(hdr) << hdr.error().message;
+    EXPECT_EQ(hdr->width, 5u);
+    EXPECT_EQ(hdr->height, 3u);
+    ASSERT_EQ(hdr->rgba.size(), 5u * 3u * 4u);
+
+    const std::array<float, 3> left_expected{{
+        bc6h_reference_float(left_base[0], spec.precision, false),
+        bc6h_reference_float(left_base[1], spec.precision, false),
+        bc6h_reference_float(left_base[2], spec.precision, false),
+    }};
+    const std::array<float, 3> right_expected{{
+        bc6h_reference_float(right_base[0], spec.precision, false),
+        bc6h_reference_float(right_base[1], spec.precision, false),
+        bc6h_reference_float(right_base[2], spec.precision, false),
+    }};
+    for (uint32_t y = 0; y < 3; ++y) {
+        for (uint32_t x = 0; x < 5; ++x) {
+            const auto& expected = x < 4 ? left_expected : right_expected;
+            EXPECT_EQ(pixel_at(*rgba, x, y)[3], 255);
+            const size_t hdr_index = (static_cast<size_t>(y) * 5u + x) * 4u;
+            EXPECT_FLOAT_EQ(hdr->rgba[hdr_index + 0], expected[0]);
+            EXPECT_FLOAT_EQ(hdr->rgba[hdr_index + 1], expected[1]);
+            EXPECT_FLOAT_EQ(hdr->rgba[hdr_index + 2], expected[2]);
+            EXPECT_EQ(hdr->rgba[hdr_index + 3], 1.0f);
+        }
+    }
+}
+
+TEST(TextureDecoderBC6HTest, ToneMappingIsMonotonicWithOpaqueAlpha) {
+    // Mode 10 (one-subset): endpoint 0 is black, endpoint 1 is 511, and the
+    // pixel weights ramp from index 0 to 15 across the block.
+    std::array<uint8_t, 16> block{};
+    set_bc6h_bits(block, 0, 3u, 5); // mode 10 descriptor
+    for (unsigned c = 0; c < 3; ++c) set_bc6h_bits(block, 35 + c * 10, 511u, 10);
+    set_bc6h_bits(block, 65, 0u, 3); // anchor pixel index 0
+    for (unsigned i = 1; i < 16; ++i) set_bc6h_bits(block, 68 + (i - 1) * 4, i, 4);
+    const Bytes data(block.begin(), block.end());
+
+    for (texture::TextureFormat format :
+         {texture::TextureFormat::BC6H, texture::TextureFormat::BC6H_SF16}) {
+        auto rgba = texture::TextureDecoder::decode(format, 4, 4, byte_view(data), false);
+        ASSERT_TRUE(rgba);
+        auto hdr = texture::TextureDecoder::decode_hdr(format, 4, 4, byte_view(data), false);
+        ASSERT_TRUE(hdr);
+
+        int previous_rgba = -1;
+        float previous_hdr = -1.0f;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const auto p = pixel_at(*rgba, i % 4, i / 4);
+            EXPECT_EQ(p[3], 255);
+            EXPECT_EQ(p[0], p[1]);
+            EXPECT_EQ(p[1], p[2]);
+            EXPECT_GE(static_cast<int>(p[0]), previous_rgba);
+            previous_rgba = static_cast<int>(p[0]);
+
+            const float r = hdr->rgba[i * 4 + 0];
+            EXPECT_EQ(r, hdr->rgba[i * 4 + 1]);
+            EXPECT_EQ(r, hdr->rgba[i * 4 + 2]);
+            EXPECT_EQ(hdr->rgba[i * 4 + 3], 1.0f);
+            EXPECT_GE(r, previous_hdr);
+            previous_hdr = r;
+        }
+        EXPECT_GE(previous_rgba, 180);
+        EXPECT_LT(pixel_at(*rgba, 0, 0)[0], 255);
+        EXPECT_GT(previous_hdr, 0.0f);
+    }
+}
+
+TEST(TextureDecoderBC6HTest, SignedNegativeEndpointsPreservedAndClamped) {
+    const Bc6hModeSpec spec{15u, 16, {4, 4, 4}}; // mode 13, one-subset
+    const std::array<uint32_t, 3> base{{0x3C00u, 0xBC00u, 0x3800u}};
+    const auto block = make_bc6h_block(spec, base);
+    const Bytes data(block.begin(), block.end());
+
+    auto rgb = texture::TextureDecoder::decode(texture::TextureFormat::BC6H_SF16, 4, 4,
+                                               byte_view(data), false);
+    ASSERT_TRUE(rgb) << rgb.error().message;
+    auto hdr = texture::TextureDecoder::decode_hdr(texture::TextureFormat::BC6H_SF16, 4, 4,
+                                                   byte_view(data), false);
+    ASSERT_TRUE(hdr) << hdr.error().message;
+    const std::array<float, 3> expected{{
+        bc6h_reference_float(base[0], spec.precision, true),
+        bc6h_reference_float(base[1], spec.precision, true),
+        bc6h_reference_float(base[2], spec.precision, true),
+    }};
+    EXPECT_LT(expected[1], 0.0f);
+    for (uint32_t i = 0; i < 16; ++i) {
+        const auto p = pixel_at(*rgb, i % 4, i / 4);
+        EXPECT_EQ(p[3], 255);
+        EXPECT_GT(p[0], 0);
+        EXPECT_EQ(p[1], 0);
+        EXPECT_GT(p[2], 0);
+        EXPECT_FLOAT_EQ(hdr->rgba[i * 4 + 0], expected[0]);
+        EXPECT_FLOAT_EQ(hdr->rgba[i * 4 + 1], expected[1]);
+        EXPECT_FLOAT_EQ(hdr->rgba[i * 4 + 2], expected[2]);
+        EXPECT_EQ(hdr->rgba[i * 4 + 3], 1.0f);
+    }
+}
+
+TEST(TextureDecoderBC6HTest, RejectsTruncatedAndInvalidInput) {
+    const Bytes short_block(15, 0);
+    const Bytes short_odd(31, 0); // 5x3 needs two 16-byte blocks.
+    const Bytes full_block(16, 0);
+    for (texture::TextureFormat format :
+         {texture::TextureFormat::BC6H, texture::TextureFormat::BC6H_SF16}) {
+        auto rgba = texture::TextureDecoder::decode(format, 4, 4, byte_view(short_block), false);
+        ASSERT_FALSE(rgba);
+        EXPECT_EQ(rgba.error().code, ErrorCode::BoundsError);
+        auto hdr = texture::TextureDecoder::decode_hdr(format, 4, 4,
+                                                       byte_view(short_block), false);
+        ASSERT_FALSE(hdr);
+        EXPECT_EQ(hdr.error().code, ErrorCode::BoundsError);
+
+        auto odd_rgba = texture::TextureDecoder::decode(format, 5, 3, byte_view(short_odd), false);
+        ASSERT_FALSE(odd_rgba);
+        EXPECT_EQ(odd_rgba.error().code, ErrorCode::BoundsError);
+        auto odd_hdr = texture::TextureDecoder::decode_hdr(format, 5, 3,
+                                                           byte_view(short_odd), false);
+        ASSERT_FALSE(odd_hdr);
+        EXPECT_EQ(odd_hdr.error().code, ErrorCode::BoundsError);
+
+        auto zero_width = texture::TextureDecoder::decode(format, 0, 4,
+                                                          byte_view(full_block), false);
+        ASSERT_FALSE(zero_width);
+        EXPECT_EQ(zero_width.error().code, ErrorCode::LimitExceeded);
+        auto zero_height = texture::TextureDecoder::decode_hdr(format, 4, 0,
+                                                               byte_view(full_block), false);
+        ASSERT_FALSE(zero_height);
+        EXPECT_EQ(zero_height.error().code, ErrorCode::LimitExceeded);
     }
 }
 

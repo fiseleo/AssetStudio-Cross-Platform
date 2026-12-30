@@ -6,6 +6,10 @@ struct DecodedImage {
     uint32_t width = 0, height = 0;
     std::vector<uint8_t> rgba;
 };
+struct DecodedFloatImage {
+    uint32_t width = 0, height = 0;
+    std::vector<float> rgba;
+};
 enum class TextureFormat : int32_t {
     Unknown = 0,
     Alpha8 = 1,
@@ -79,6 +83,7 @@ enum class TextureFormat : int32_t {
     RG32,
     RGB48,
     RGBA64,
+    BC6H_SF16 = 1001,
     BC1 = DXT1,
     BC3 = DXT5,
     ETC1 = ETC_RGB4,
@@ -279,6 +284,8 @@ constexpr TextureFormat to_texture_format(GraphicsFormat g) {
         return TextureFormat::RFloat;
     case GraphicsFormat::R32G32_SFloat:
         return TextureFormat::RGFloat;
+    case GraphicsFormat::R32G32B32_SFloat:
+        return TextureFormat::RGBFloat;
     case GraphicsFormat::R32G32B32A32_SFloat:
         return TextureFormat::RGBAFloat;
     case GraphicsFormat::R4G4B4A4_UNormPack16:
@@ -302,6 +309,8 @@ constexpr TextureFormat to_texture_format(GraphicsFormat g) {
         return TextureFormat::BC5;
     case GraphicsFormat::RGB_BC6H_UFloat:
         return TextureFormat::BC6H;
+    case GraphicsFormat::RGB_BC6H_SFloat:
+        return TextureFormat::BC6H_SF16;
     case GraphicsFormat::RGBA_BC7_SRGB:
     case GraphicsFormat::RGBA_BC7_UNorm:
         return TextureFormat::BC7;

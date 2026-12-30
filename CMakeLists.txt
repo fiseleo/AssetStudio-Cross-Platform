@@ -115,7 +115,7 @@ target_link_libraries(assetstudio_unity PUBLIC assetstudio::io assetstudio::comp
 
 assetstudio_require_libdeflate()
 add_library(assetstudio_texture_blocks OBJECT src/texture/blocks/astc.cpp
-    src/texture/blocks/bcn.cpp src/texture/blocks/etc.cpp)
+    src/texture/blocks/bc6h.cpp src/texture/blocks/bcn.cpp src/texture/blocks/etc.cpp)
 target_include_directories(assetstudio_texture_blocks PRIVATE src)
 assetstudio_sanitizers(assetstudio_texture_blocks)
 add_library(assetstudio_texture STATIC src/texture/SimdTextureOps.cpp

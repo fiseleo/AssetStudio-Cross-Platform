@@ -32,6 +32,7 @@ Layout layout(TextureFormat f) {
     case BGRA32:
     case ARGB32:
     case RFloat:
+    case RGB9e5Float:
     case RGHalf:
     case RG32:
         return {1, 4};
@@ -43,6 +44,7 @@ Layout layout(TextureFormat f) {
         return {1, 8};
     case RGBFloat:
         return {1, 12};
+    case ARGBFloat:
     case RGBAFloat:
         return {1, 16};
     case DXT1:
@@ -53,6 +55,8 @@ Layout layout(TextureFormat f) {
         return {4, 8};
     case DXT5:
     case BC5:
+    case BC6H:
+    case BC6H_SF16:
     case BC7:
     case ETC2_RGBA8:
         return {4, 16};
@@ -120,6 +124,12 @@ void blocks(TextureFormat f, const uint8_t *p, DecodedImage &d, Layout l) {
                 bc(f, p, rgba);
                 bgra = false;
                 break;
+            case BC6H:
+            case BC6H_SF16:
+                decode_bc6h(p, 4, 4, f == BC6H_SF16, buf);
+                std::memcpy(rgba, buf, 64);
+                bgra = false;
+                break;
             case BC7:
                 decode_bc7(p, 4, 4, buf);
                 break;
@@ -151,6 +161,23 @@ void blocks(TextureFormat f, const uint8_t *p, DecodedImage &d, Layout l) {
 uint8_t normalized(float f) {
     return !(f > 0) ? 0 : f >= 1 ? 255 : uint8_t(f * 255 + 0.5f);
 }
+using FloatColor = std::array<float, 4>;
+FloatColor float_pixel(TextureFormat f, const uint8_t *p, unsigned bytes) {
+    FloatColor c{0, 0, 0, 1};
+    if (f == RGB9e5Float) {
+        auto v = io::read_le<uint32_t>(p);
+        float scale = std::ldexp(1.0f, int(v >> 27) - 24);
+        for (unsigned i = 0; i < 3; ++i)
+            c[i] = float((v >> (9 * i)) & 511) * scale;
+    } else if (f == RHalf || f == RGHalf || f == RGBAHalf) {
+        for (unsigned i = 0; i < bytes / 2; ++i)
+            c[i] = half_to_float(io::read_le<uint16_t>(p + i * 2));
+    } else {
+        for (unsigned i = 0; i < bytes / 4; ++i)
+            c[f == ARGBFloat ? (i + 3) % 4 : i] = io::read_le<float>(p + i * 4);
+    }
+    return c;
+}
 Color pixel(TextureFormat f, const uint8_t *p, unsigned bytes) {
     Color c{0, 0, 0, 255};
     switch (f) {
@@ -176,16 +203,16 @@ Color pixel(TextureFormat f, const uint8_t *p, unsigned bytes) {
     case RFloat:
     case RGFloat:
     case RGBFloat:
+    case ARGBFloat:
     case RGBAFloat:
-        for (unsigned i = 0; i < bytes / 4; i++)
-            c[i] = normalized(io::read_le<float>(p + i * 4));
-        break;
+    case RGB9e5Float:
     case RHalf:
     case RGHalf:
-    case RGBAHalf:
-        for (unsigned i = 0; i < bytes / 2; i++)
-            c[i] = normalized(half_to_float(io::read_le<uint16_t>(p + i * 2)));
+    case RGBAHalf: {
+        auto values = float_pixel(f, p, bytes);
+        std::transform(values.begin(), values.end(), c.begin(), normalized);
         break;
+    }
     default:
         for (unsigned i = 0; i < bytes / 2; i++)
             c[i] = uint8_t((io::read_le<uint16_t>(p + i * 2) + 128) / 257);
@@ -199,6 +226,33 @@ Result<size_t> TextureDecoder::level_size(TextureFormat f, uint32_t w, uint32_t 
                 ErrorCode::LimitExceeded);
         auto [n, b] = layout(f);
         return size_t((w + n - 1) / n) * ((h + n - 1) / n) * b;
+    });
+}
+Result<DecodedFloatImage> TextureDecoder::decode_hdr(TextureFormat f, uint32_t w, uint32_t h,
+                                                     Bytes data, bool flip) {
+    return checked([&] {
+        bool compressed = f == BC6H || f == BC6H_SF16;
+        require(compressed || f == RHalf || f == RGHalf || f == RGBAHalf || f == RFloat ||
+                    f == RGFloat || f == RGBFloat || f == RGBAFloat || f == ARGBFloat || f == RGB9e5Float,
+                "Unsupported HDR texture format", ErrorCode::NotSupported);
+        range(0, take(level_size(f, w, h)), data.size());
+        size_t row = size_t(w) * 4;
+        DecodedFloatImage d{w, h, std::vector<float>(row * h)};
+        auto p = reinterpret_cast<const uint8_t *>(data.data());
+        if (compressed) {
+            require(decode_bc6h_float(p, w, h, f == BC6H_SF16, d.rgba.data()) != 0,
+                    "Invalid BC6H texture");
+        } else {
+            auto bytes = layout(f).bytes;
+            for (size_t i = 0; i < d.rgba.size(); i += 4, p += bytes)
+                std::copy_n(float_pixel(f, p, bytes).data(), 4, d.rgba.data() + i);
+        }
+        if (flip)
+            for (size_t y = 0; y < h / 2; ++y) {
+                auto top = d.rgba.data() + y * row;
+                std::swap_ranges(top, top + row, d.rgba.data() + (h - 1 - y) * row);
+            }
+        return d;
     });
 }
 Result<DecodedImage> TextureDecoder::decode(TextureFormat f, uint32_t w, uint32_t h, Bytes data,
@@ -230,7 +284,7 @@ Result<DecodedImage> TextureDecoder::decode(const unity::Texture2D &t, const uni
     return checked([&] {
         require(t.width > 0 && t.height > 0, "Invalid texture dimensions");
         auto w = uint32_t(t.width), h = uint32_t(t.height);
-        auto f = TextureFormat(t.format);
+        auto f = t.graphics_format ? graphics_format_to_texture_format(t.format) : TextureFormat(t.format);
         auto n = take(level_size(f, w, h));
         io::ByteBuffer bytes;
         auto data = t.image_data;
