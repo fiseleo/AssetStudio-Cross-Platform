@@ -1,4 +1,7 @@
 #include "CoreObjects.hpp"
+#include "SpriteLayout.hpp"
+#include "ShaderLayout.hpp"
+#include "core/Logging.hpp"
 #include "unity/Parse.hpp"
 #include <sstream>
 namespace assetstudio::unity {
@@ -115,8 +118,14 @@ struct Layout : Cursor {
         }
         return t;
     }
-    Texture2D texture(bool header_only = false) {
+    std::vector<uint8_t> octets(size_t size) {
+        auto data = bytes(size);
+        auto first = reinterpret_cast<const uint8_t *>(data.data());
+        return {first, first + size};
+    }
+    Texture2D texture(uint64_t object_size = 0, const TypeTree *tree = nullptr) {
         auto t = texture_base();
+        t.target_platform = file.target_platform;
         t.width = i32();
         t.height = i32();
         skip(4);
@@ -130,7 +139,12 @@ struct Layout : Cursor {
             skip(1);
         if (v.at_least(2019, 3))
             skip(1);
-        if (v.at_least(2022, 2)) {
+        auto has_field = [&](std::string_view name) {
+            return !tree || tree->nodes.empty() || std::ranges::any_of(tree->nodes, [&](const auto &node) {
+                return node.level == 1 && node.name == name;
+            });
+        };
+        if (v.at_least(2022, 2) && has_field("m_MipmapLimitGroupName")) {
             align();
             aligned();
         }
@@ -147,12 +161,25 @@ struct Layout : Cursor {
             skip(4);
         if (v.at_least(3, 5))
             skip(4);
-        if (v.at_least(2020, 2)) {
-            skip(u32());
-            align();
+        if (v.at_least(2020, 2) && has_field("m_PlatformBlob")) {
+            auto start = r.pos();
+            auto size = i32();
+            auto remaining = (object_size ? object_size : r.size()) - r.pos();
+            // Leave room for the aligned image length. A header prefix may need a retry.
+            if (size < 0 || ((uint64_t(size) + 3) & ~uint64_t(3)) + 4 > remaining) {
+                logging::warn("Texture {} has invalid platform blob length {}, rewinding", t.name, size);
+                take(r.seek(start));
+                // A missing blob field leaves the image length here. If even that
+                // cannot fit, discard just the corrupt marker and try the next word.
+                if (size < 0 || uint64_t(size) > remaining)
+                    skip(4);
+            } else {
+                t.platform_blob = octets(size_t(size));
+                align();
+            }
         }
         auto length = u32();
-        if (header_only && length) {
+        if (object_size && length) {
             t.stream = {r.pos(), length, {}};
             return t;
         }
@@ -177,32 +204,90 @@ struct Layout : Cursor {
             for (auto &f : s.pivot)
                 f = get<float>();
         skip(4);
-        if (v.at_least(5, 3) && !v.at_least(6000, 5, 0, 'a', 3))
+        if (v.at_least(5, 3) && !v.at_least(6000, 5))
             skip(1);
         align();
         if (v.at_least(2017)) {
-            skip(24);
+            s.render_data_key = octets(24);
             strings();
             s.atlas = pointer();
         }
         s.texture = pointer<Texture2D>();
+        if (!r.remaining() || (v.at_least(5, 2) && r.remaining() < (file.header.version >= 14 ? 12u : 8u)))
+            return s;
+        if (v.at_least(5, 2))
+            s.alpha_texture = pointer();
+        if (v.at_least(2019))
+            for (auto n = count(16); n; --n) {
+                pointer();
+                aligned();
+            }
+        if (v.at_least(5, 6))
+            skip_sprite_geometry(*this, v);
+        else {
+            array(v.at_least(4, 4) ? 12 : 20);
+            array(2);
+            align();
+        }
+        for (auto &f : s.texture_rect)
+            f = get<float>();
+        s.has_texture_rect = true;
+        skip(v.at_least(5, 6) ? 16 : 8); // textureRectOffset, atlasRectOffset
+        s.settings_raw = u32();
+        if (v.at_least(4, 5))
+            skip(16); // uvTransform
+        if (v.at_least(2017))
+            s.downscale_multiplier = get<float>();
         return s;
+    }
+    CompressedMesh compressed_mesh() {
+        CompressedMesh m;
+        auto read = [&](auto &packed) {
+            packed.num_items = u32();
+            if constexpr (requires { packed.range; }) {
+                packed.range = get<float>();
+                packed.start = get<float>();
+            }
+            packed.data = bytes(u32());
+            align();
+            packed.bit_size = byte();
+            align();
+        };
+        read(m.vertices);
+        read(m.uv);
+        if (!v.at_least(5))
+            read(m.bind_poses);
+        read(m.normals);
+        read(m.tangents);
+        read(m.weights);
+        read(m.normal_signs);
+        read(m.tangent_signs);
+        if (v.at_least(5))
+            read(m.float_colors);
+        read(m.bone_indices);
+        read(m.triangles);
+        if (v.at_least(5))
+            m.uv_info = u32();
+        else if (v.at_least(3, 5))
+            read(m.colors);
+        return m;
     }
     Mesh mesh() {
         Mesh m;
         m.name = aligned();
-        require(v.at_least(5), "Legacy mesh requires a TypeTree", ErrorCode::NotSupported);
-        size_t stride = v.at_least(2017, 3) ? 48 : 44;
-        m.sub_mesh_count = count(stride);
-        skip(stride * m.sub_mesh_count);
-        array(40);
-        array(12);
-        for (auto n = count(16); n; --n) {
-            aligned();
-            skip(12);
-        }
-        array(4);
-        array(64);
+        require(v.at_least(4, 3), "Legacy mesh requires a TypeTree", ErrorCode::NotSupported);
+        auto capture = [&](auto read) {
+            auto start = r.pos();
+            read();
+            return take(r.view(start, r.pos() - start));
+        };
+        m.sub_meshes = capture([&] {
+            size_t stride = v.at_least(2017, 3) ? 48 : 44;
+            m.sub_mesh_count = count(stride);
+            skip(stride * m.sub_mesh_count);
+        });
+        m.blend_shapes = capture([&] { skip_blend_shapes(*this); });
+        m.bind_poses = capture([&] { array(64); });
         array(4);
         skip(4);
         if (v.at_least(2019)) {
@@ -210,29 +295,28 @@ struct Layout : Cursor {
             array(4);
         }
         auto compression = byte();
-        skip(3);
+        skip(v.at_least(5) ? 3 : 4);
         align();
         if (v.at_least(2017, 3, 1, 'p', 1) || (v.at_least(2017, 3) && !compression))
             m.index_format = u32();
         m.index_buffer = bytes(u32());
         align();
         if (!v.at_least(2018, 2))
-            array(32);
+            m.skin = capture([&] { array(32); });
         if (!v.at_least(2018))
             skip(4);
         m.vertex_count = u32();
-        array(4);
+        m.channels = capture([&] { array(4); });
+        if (!v.at_least(5))
+            array(12); // legacy stream descriptors
         m.vertex_buffer = bytes(u32());
-        if (m.vertex_buffer.empty() && m.vertex_count && v.at_least(2018, 3) && r.remaining()) {
-            // Locate streamed vertices in stripped files without unpacking the compressed mesh.
+        if (r.remaining())
             align();
-            for (unsigned i = 0; i < 10; ++i) {
-                skip(i < 4 || i == 7 ? 12 : 4); // PackedFloatVector or PackedIntVector
-                skip(u32());
-                align();
-                skip(4); // bit size and padding
-            }
-            skip(4 + 24 + 4); // UV info, bounds and usage flags
+        if (r.remaining())
+            m.compressed_mesh = compressed_mesh();
+        if (m.vertex_buffer.empty() && m.vertex_count && !m.compressed_mesh.vertices.num_items &&
+            v.at_least(2018, 3) && r.remaining()) {
+            skip(24 + 4); // bounds and usage flags
             if (v.at_least(2022, 1))
                 skip(4); // cooking options (or pre-bake flags after usage flags were removed)
             for (int i = 0; i < 2; ++i) {
@@ -294,9 +378,9 @@ struct Layout : Cursor {
             a.stream.size = get<uint64_t>();
             a.format = i32();
         } else {
-            skip(4);
             a.format = i32();
-            skip(4);
+            a.sound_type = i32();
+            skip(4); // m_3D, m_UseHardware and alignment
             if (v.at_least(3, 2))
                 skip(4);
             a.stream.size = u32();
@@ -348,14 +432,60 @@ bool named(int32_t id) {
         return false;
     }
 }
+void tree_passes(Shader &s, const TypeTree &tree, FieldView field, std::endian endian) {
+    auto start = std::ranges::find(tree.nodes, "m_SubShaders", &TypeTreeNode::name);
+    require(start != tree.nodes.end(), "Missing shader layout");
+    TypeTree layout;
+    for (auto it = start; it != tree.nodes.end() && (it == start || it->level > start->level); ++it) {
+        layout.nodes.push_back(*it);
+        layout.nodes.back().level -= start->level;
+    }
+    auto shaders = take(TypeTreeSerializer::dump(layout, io::BinaryReader(field.data, endian)));
+    auto sub = [](const nlohmann::json &item, int tier) {
+        return ShaderSubProgram{item.value("m_BlobIndex", 0u), item.value("m_GpuProgramType", 0),
+                                item.value("m_ShaderHardwareTier", tier)};
+    };
+    for (auto &shader : shaders)
+        for (auto &pass : shader["m_Passes"]) {
+            auto &out = s.passes.emplace_back();
+            out.name = pass.value("m_Name", "");
+            out.type = pass.value("m_Type", 0);
+            for (auto &[stage, program] : pass.items()) {
+                if (!program.contains("m_SubPrograms") && !program.contains("m_PlayerSubPrograms") &&
+                    !program.contains("m_ParameterBlobIndices"))
+                    continue;
+                auto &p = out.programs.emplace_back();
+                p.stage = stage;
+                for (auto &item : program["m_SubPrograms"])
+                    p.sub_programs.push_back(sub(item, 0));
+                for (auto &row : program["m_PlayerSubPrograms"]) {
+                    auto tier = int(p.player_sub_programs.size());
+                    auto &items = p.player_sub_programs.emplace_back();
+                    for (auto &item : row)
+                        items.push_back(sub(item, tier));
+                }
+                if (program.contains("m_ParameterBlobIndices"))
+                    program.at("m_ParameterBlobIndices").get_to(p.parameter_blob_indices);
+            }
+        }
+}
 Mesh tree_mesh(Layout &in, const TypeTree &tree) {
     Mesh m;
     for (auto field : take(TypeTreeSerializer::fields(tree, in.r))) {
         Layout r(field.data, in.file);
         if (field.name == "m_Name" && field.level == 1)
             m.name = r.aligned();
-        else if (field.name == "m_SubMeshes")
+        else if (field.name == "m_SubMeshes") {
             m.sub_mesh_count = r.u32();
+            m.sub_meshes = field.data;
+        } else if (field.name == "m_Channels")
+            m.channels = field.data;
+        else if (field.name == "m_Shapes" && field.level == 1)
+            m.blend_shapes = field.data;
+        else if (field.name == "m_BindPose" && field.level == 1)
+            m.bind_poses = field.data;
+        else if (field.name == "m_Skin")
+            m.skin = field.data;
         else if (field.name == "m_IndexFormat")
             m.index_format = r.u32();
         else if (field.name == "m_IndexBuffer")
@@ -364,6 +494,8 @@ Mesh tree_mesh(Layout &in, const TypeTree &tree) {
             m.vertex_count = r.u32();
         else if (field.name == "m_DataSize" && field.level == 2)
             m.vertex_buffer = r.bytes(r.u32());
+        else if (field.name == "m_CompressedMesh")
+            m.compressed_mesh = r.compressed_mesh();
         else if (field.name == "m_StreamData")
             m.stream = r.stream();
     }
@@ -379,7 +511,7 @@ Result<MediaHeader> media_header(const SerializedFile &file, const ResourceFile 
                 Layout reader(prefix, file);
                 reader.editor();
                 if (id == int32_t(ClassIDType::Texture2D))
-                    return reader.texture(true);
+                    return reader.texture(raw.size());
                 require(id == int32_t(ClassIDType::AudioClip), "Invalid media class");
                 return reader.audio(raw.size());
             });
@@ -437,7 +569,7 @@ Result<CoreObject> parse_object(ObjectReader reader) {
                 break;
             case ClassIDType::Cubemap:
             case ClassIDType::Texture2D:
-                value = in.texture();
+                value = in.texture(0, tree);
                 if (id == ClassIDType::Cubemap) {
                     auto &cube = std::get<Texture2D>(value);
                     cube.depth = 6;
@@ -462,16 +594,30 @@ Result<CoreObject> parse_object(ObjectReader reader) {
                 break;
             case ClassIDType::Shader: {
                 auto shader = in.shader();
+                shader.segmented = f.version.at_least(2019, 3);
                 if (tree && !tree->nodes.empty()) {
                     auto fields = TypeTreeSerializer::fields(*tree, reader.reader());
                     if (fields)
                         for (auto &field : *fields) {
-                            Layout data(field.data, f);
+                            ShaderLayout data(Cursor(field.data, f.header.endian), f.version);
+                            if (field.name == "m_SubShaders")
+                                tree_passes(shader, *tree, field, f.header.endian);
+                            if (field.name == "platforms")
+                                shader.platforms = data.words(4096);
+                            if (field.name == "offsets")
+                                shader.offsets = data.table(shader.segmented);
+                            if (field.name == "compressedLengths")
+                                shader.compressed_lengths = data.table(shader.segmented);
+                            if (field.name == "decompressedLengths")
+                                shader.decompressed_lengths = data.table(shader.segmented);
                             if (field.name == "m_Name" && field.level == 2)
                                 shader.name = data.aligned();
                             if (field.name == "compressedBlob")
                                 shader.compressed_blob = data.bytes(data.u32());
                         }
+                } else if (shader.segmented && in.r.remaining() > uint64_t(shader.sub_shader_count) * 4) {
+                    // A metadata-only object can end after the empty pass counts.
+                    ShaderLayout(in, f.version).read(shader);
                 }
                 value = std::move(shader);
                 break;

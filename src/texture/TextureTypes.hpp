@@ -73,16 +73,23 @@ enum class TextureFormat : int32_t {
     R8,
     ETC_RGB4Crunched,
     ETC2_RGBA8Crunched,
-    R16_Alt,
-    ASTC_HDR_4x4,
-    ASTC_HDR_5x5,
-    ASTC_HDR_6x6,
-    ASTC_HDR_8x8,
-    ASTC_HDR_10x10,
-    ASTC_HDR_12x12,
-    RG32,
-    RGB48,
-    RGBA64,
+    ASTC_HDR_4x4 = 66,
+    ASTC_HDR_5x5 = 67,
+    ASTC_HDR_6x6 = 68,
+    ASTC_HDR_8x8 = 69,
+    ASTC_HDR_10x10 = 70,
+    ASTC_HDR_12x12 = 71,
+    RG32 = 72,
+    RGB48 = 73,
+    RGBA64 = 74,
+    R8_SIGNED = 75,
+    RG16_SIGNED = 76,
+    RGB24_SIGNED = 77,
+    RGBA32_SIGNED = 78,
+    R16_SIGNED = 79,
+    RG32_SIGNED = 80,
+    RGB48_SIGNED = 81,
+    RGBA64_SIGNED = 82,
     BC6H_SF16 = 1001,
     BC1 = DXT1,
     BC3 = DXT5,
@@ -242,18 +249,30 @@ enum class GraphicsFormat : int32_t {
 };
 constexpr TextureFormat to_texture_format(GraphicsFormat g) {
     switch (g) {
+    case GraphicsFormat::R8_SNorm:
+    case GraphicsFormat::R8_SInt:
+        return TextureFormat::R8_SIGNED;
     case GraphicsFormat::R8_SRGB:
     case GraphicsFormat::R8_UNorm:
     case GraphicsFormat::R8_UInt:
         return TextureFormat::R8;
+    case GraphicsFormat::R8G8_SNorm:
+    case GraphicsFormat::R8G8_SInt:
+        return TextureFormat::RG16_SIGNED;
     case GraphicsFormat::R8G8_SRGB:
     case GraphicsFormat::R8G8_UNorm:
     case GraphicsFormat::R8G8_UInt:
         return TextureFormat::RG16;
+    case GraphicsFormat::R8G8B8_SNorm:
+    case GraphicsFormat::R8G8B8_SInt:
+        return TextureFormat::RGB24_SIGNED;
     case GraphicsFormat::R8G8B8_SRGB:
     case GraphicsFormat::R8G8B8_UNorm:
     case GraphicsFormat::R8G8B8_UInt:
         return TextureFormat::RGB24;
+    case GraphicsFormat::R8G8B8A8_SNorm:
+    case GraphicsFormat::R8G8B8A8_SInt:
+        return TextureFormat::RGBA32_SIGNED;
     case GraphicsFormat::R8G8B8A8_SRGB:
     case GraphicsFormat::R8G8B8A8_UNorm:
     case GraphicsFormat::R8G8B8A8_UInt:
@@ -262,15 +281,27 @@ constexpr TextureFormat to_texture_format(GraphicsFormat g) {
     case GraphicsFormat::B8G8R8A8_UNorm:
     case GraphicsFormat::B8G8R8A8_UInt:
         return TextureFormat::BGRA32;
+    case GraphicsFormat::R16_SNorm:
+    case GraphicsFormat::R16_SInt:
+        return TextureFormat::R16_SIGNED;
     case GraphicsFormat::R16_UNorm:
     case GraphicsFormat::R16_UInt:
         return TextureFormat::R16;
+    case GraphicsFormat::R16G16_SNorm:
+    case GraphicsFormat::R16G16_SInt:
+        return TextureFormat::RG32_SIGNED;
     case GraphicsFormat::R16G16_UNorm:
     case GraphicsFormat::R16G16_UInt:
         return TextureFormat::RG32;
+    case GraphicsFormat::R16G16B16_SNorm:
+    case GraphicsFormat::R16G16B16_SInt:
+        return TextureFormat::RGB48_SIGNED;
     case GraphicsFormat::R16G16B16_UNorm:
     case GraphicsFormat::R16G16B16_UInt:
         return TextureFormat::RGB48;
+    case GraphicsFormat::R16G16B16A16_SNorm:
+    case GraphicsFormat::R16G16B16A16_SInt:
+        return TextureFormat::RGBA64_SIGNED;
     case GraphicsFormat::R16G16B16A16_UNorm:
     case GraphicsFormat::R16G16B16A16_UInt:
         return TextureFormat::RGBA64;

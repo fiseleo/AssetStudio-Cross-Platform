@@ -1,7 +1,9 @@
 #include "TypeTree.hpp"
 #include "unity/serialized/SerializedFile.hpp"
 #include "unity/Parse.hpp"
+#include "core/Logging.hpp"
 #include <charconv>
+#include <set>
 
 namespace assetstudio::unity {
 using namespace detail;
@@ -54,7 +56,10 @@ Result<TypeTree> TypeTree::parse(io::BinaryReader &input, uint32_t format, size_
             legacy(r, tree, 0, budget);
         else {
             if (format >= 23) {
-                require(take(r.r.read_string(4)) == "mhtt", "Invalid TypeTree blob");
+                auto magic = take(r.r.read_string(4));
+                require(magic == "mhtt" || magic == "tthm", "Invalid TypeTree blob");
+                if (magic == "tthm")
+                    logging::warn("TypeTree uses reversed magic tthm");
                 r.skip(4);
             }
             size_t stride = format >= 19 ? 32 : 24;
@@ -76,7 +81,12 @@ Result<TypeTree> TypeTree::parse(io::BinaryReader &input, uint32_t format, size_
                 append(tree, std::move(node), budget);
             }
             r.skip(length);
-            if (format >= 26)
+            bool hashes = format >= 26;
+            if (format >= 23 && !hashes && r.r.remaining() >= 4) {
+                auto probe = r;
+                hashes = r.r.remaining() == 4 + 16ull * probe.u32();
+            }
+            if (hashes)
                 for (auto n = r.count(16); n; --n) {
                     charge(budget, 32);
                     tree.references.push_back(r.hash());
@@ -89,23 +99,37 @@ Result<TypeTree> TypeTree::parse(io::BinaryReader &input, uint32_t format, size_
 VoidResult TypeTree::expand(const std::map<Hash128, TypeTree> &shared, size_t &budget) {
     return checked([&] {
         TypeTree out;
-        auto visit = [&](auto &self, const TypeTree &tree, uint32_t base, bool skip) -> void {
-            for (size_t i = skip; i < tree.nodes.size(); ++i) {
-                auto node = tree.nodes[i];
-                node.level += base;
-                node.index = static_cast<int32_t>(out.nodes.size());
-                bool ref = node.flags & 32;
-                node.flags &= ~32u;
-                append(out, node, budget);
-                if (ref) {
-                    require(node.reference < tree.references.size(), "Invalid subtree index");
-                    auto it = shared.find(tree.references[node.reference]);
-                    require(it != shared.end(), "Missing shared subtree");
-                    self(self, it->second, node.level, true);
+        std::set<Hash128> active;
+        auto visit = [&](auto &self, const TypeTree &tree, size_t root) -> void {
+            const bool splice = !active.empty();
+            const auto base = splice ? out.nodes[root].level : 0;
+            for (size_t i = 0; i < tree.nodes.size(); ++i) {
+                const auto &node = tree.nodes[i];
+                size_t index = root;
+                if (splice && i == 0) {
+                    out.nodes[root].flags = node.flags & ~0x20u;
+                } else {
+                    index = out.nodes.size();
+                    auto copy = node;
+                    copy.level += base;
+                    copy.index = static_cast<int32_t>(index);
+                    append(out, std::move(copy), budget);
                 }
+                if (!(node.flags & 0x20))
+                    continue;
+                require(node.reference < tree.references.size(), "Invalid subtree index");
+                const auto &hash = tree.references[node.reference];
+                auto it = shared.find(hash);
+                require(it != shared.end() && !it->second.nodes.empty(), "Missing shared subtree");
+                require(active.size() < 64, "Shared subtree nesting limit");
+                require(active.insert(hash).second, "Cyclic shared subtree");
+                self(self, it->second, index);
+                active.erase(hash);
+                while (i + 1 < tree.nodes.size() && tree.nodes[i + 1].level > node.level)
+                    ++i;
             }
         };
-        visit(visit, *this, 0, false);
+        visit(visit, *this, 0);
         *this = std::move(out);
     });
 }

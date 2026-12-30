@@ -1,6 +1,19 @@
 # AssetStudio Native — Progress Log
 
-> **Last updated**: 2026-12-30 (Phase 7.5 complete, branch `native-rewrite`)
+> **Last updated**: 2026-12-30 (Large-directory index fix + Razviar upstream diff complete, branch `native-rewrite`)
+
+## 2026-12-30 — Large-Directory Export & Razviar Upstream Sync
+
+- **Task 1 (`7c74d47`)** — Fixed `Index allocation limit` on large game directories and added chunked streaming directory export:
+  - Added `detect_system_total_ram()` (Windows/macOS/Linux) and replaced the hardcoded `256 MiB` limit with configurable `AssetDatabase::index_limit_` (default: 50% of total physical RAM clamped to `[2 GiB, 16 GiB]`; `0` = unlimited).
+  - Replaced inflated `charge()` estimate (`2 * sizeof(AssetRecord) + 128`) with realistic footprint accounting, reserved/moved `Batch` merges, and propagated `LimitExceeded` instead of swallowing it in directory mode.
+  - Added `AssetDatabase::clear()`, `collect_files()`, `load_files()`, `PipelineExporter::export_directory()` (shared `DirectoryCache`, `ConflictTracker`, `MemoryBudget`, and catalog across chunks), and CLI `--index-limit <SIZE>` (`list`/`export`/`benchmark`).
+  - Verified with new unit tests for `default_index_limit()`, `set_index_limit()`, `clear()`, and cross-chunk conflict deduplication: **`214/214` CTest passed** (`PASS (Debug ASan/UBSan, CTest, Release)`).
+- **Task 2 (`feat(unity,processing): port selected Razviar standard Unity format fixes and tests`)** — Audited `../ref-razviar` (`docs/UPSTREAM_CHANGES.md`, 27 items: 11 Must, 9 Nice, 7 Skip):
+  - **Adopted (13)**: `R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R18` (UnityFS v6 padding, formats 23–26 TypeTree hash lists/splicing/sidecar resolution, version warnings, `TextureFormat` 66–82 signed decoding, Switch `target_platform == 38` deswizzling, `Sprite`/`SpriteAtlas` `SecondarySpriteTexture` alignment & 6000.6 `spriteInstanceData`, 6000.6 `cah:/` bare resources, `CompressedMesh` decoding, Shader segmented blobs/`m_PlayerSubPrograms`/`m_ParameterBlobIndices`, FSB5 `PCM8` WAV & pre-5 `AudioClip`).
+  - **Deferred (7)**: `R13–R17, R19–R20`. **Skipped (7 + Windows/Crypto)**: `R21–R27` and all Windows/WinForms/proprietary crypto hacks per `REWRITE_PLAN.md` §2.
+  - Added 13 synthetic regression tests across `tests/unity/unity_tests.cpp`, `tests/processing/processing_tests.cpp`, and `tests/exporter/exporter_tests.cpp`.
+  - Final verification: **`./scripts/verify.sh --release`** → **`227/227` CTest passed (0 failed, 6.85 s)**, **`PASS (Debug ASan/UBSan, CTest, Release)`**. Cross-platform audit clean.
 
 ## Phase 7.5 Acceptance Summary
 

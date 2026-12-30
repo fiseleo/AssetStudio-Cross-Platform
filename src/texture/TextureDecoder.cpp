@@ -15,31 +15,38 @@ struct Layout {
 Layout layout(TextureFormat f) {
     switch (f) {
     case Alpha8:
+    case R8_SIGNED:
     case R8:
         return {1, 1};
     case RHalf:
+    case R16_SIGNED:
     case R16:
-    case R16_Alt:
+    case RG16_SIGNED:
     case RG16:
     case RGB565:
     case RGBA4444:
     case ARGB4444:
         return {1, 2};
+    case RGB24_SIGNED:
     case RGB24:
     case BGR24:
         return {1, 3};
+    case RGBA32_SIGNED:
     case RGBA32:
     case BGRA32:
     case ARGB32:
     case RFloat:
     case RGB9e5Float:
     case RGHalf:
+    case RG32_SIGNED:
     case RG32:
         return {1, 4};
+    case RGB48_SIGNED:
     case RGB48:
         return {1, 6};
     case RGFloat:
     case RGBAHalf:
+    case RGBA64_SIGNED:
     case RGBA64:
         return {1, 8};
     case RGBFloat:
@@ -180,6 +187,13 @@ FloatColor float_pixel(TextureFormat f, const uint8_t *p, unsigned bytes) {
 }
 Color pixel(TextureFormat f, const uint8_t *p, unsigned bytes) {
     Color c{0, 0, 0, 255};
+    if (f >= R8_SIGNED && f <= RGBA64_SIGNED) {
+        // Bias the sign bit of the most significant byte (little-endian samples).
+        unsigned stride = f >= R16_SIGNED ? 2 : 1;
+        for (unsigned i = 0; i < bytes / stride; ++i)
+            c[i] = p[(i + 1) * stride - 1] ^ 0x80;
+        return c;
+    }
     switch (f) {
     case Alpha8:
         return {255, 255, 255, *p};
@@ -219,7 +233,54 @@ Color pixel(TextureFormat f, const uint8_t *p, unsigned bytes) {
     }
     return c;
 }
+// Tegra block-linear layout. Each GOB contains eight 64-byte rows.
+struct SwitchLayout {
+    size_t row, rows, columns, height, padded;
+
+    io::ByteBuffer linearize(Bytes data) const {
+        require(data.size() >= padded, "Truncated Switch mip");
+        io::ByteBuffer out(row * rows);
+        // Visit only the 16-byte sectors that survive cropping.
+        for (size_t y = 0; y < rows; ++y) {
+            auto block = y / (8 * height);
+            auto gob = (y / 8) % height;
+            for (size_t x = 0; x < row; x += 16) {
+                auto base = ((block * columns + x / 64) * height + gob) * 512;
+                auto offset = (x & 32) * 8 + (y & 6) * 32 + (x & 16) * 2 + (y & 1) * 16;
+                std::memcpy(out.data() + y * row + x, data.data() + base + offset,
+                            std::min<size_t>(16, row - x));
+            }
+        }
+        return out;
+    }
+};
+SwitchLayout switch_layout(const unity::Texture2D &t, TextureFormat &f) {
+    require(t.platform_blob.size() >= 12, "Truncated Switch platform blob");
+    auto exponent = io::read_le<uint32_t>(t.platform_blob.data() + 8);
+    require(exponent <= 8, "Invalid Switch block height");
+    if (f == RGB24)
+        f = RGBA32;
+    else if (f == BGR24)
+        f = BGRA32;
+    auto w = uint32_t(t.width), h = uint32_t(t.height);
+    auto size = take(TextureDecoder::level_size(f, w, h));
+    auto edge = layout(f).edge;
+    size_t rows = (h + edge - 1) / edge, row = size / rows;
+    size_t height = 1u << exponent, columns = (row + 63) / 64;
+    auto blocks = (rows + 8 * height - 1) / (8 * height);
+    uint64_t padded = uint64_t(columns) * blocks * height * 512;
+    require(padded <= 1u << 30, "Switch mip too large", ErrorCode::LimitExceeded);
+    return {row, rows, columns, height, size_t(padded)};
+}
 } // namespace
+Result<size_t> TextureDecoder::storage_size(const unity::Texture2D &t) {
+    return checked([&] {
+        auto f = t.graphics_format ? graphics_format_to_texture_format(t.format) : TextureFormat(t.format);
+        if (t.target_platform == 38 && !t.platform_blob.empty())
+            return switch_layout(t, f).padded;
+        return take(level_size(f, uint32_t(t.width), uint32_t(t.height)));
+    });
+}
 Result<size_t> TextureDecoder::level_size(TextureFormat f, uint32_t w, uint32_t h) {
     return checked([&] {
         require(w && h && uint64_t(w) * h <= 1u << 26, "Invalid texture dimensions",
@@ -285,11 +346,19 @@ Result<DecodedImage> TextureDecoder::decode(const unity::Texture2D &t, const uni
         require(t.width > 0 && t.height > 0, "Invalid texture dimensions");
         auto w = uint32_t(t.width), h = uint32_t(t.height);
         auto f = t.graphics_format ? graphics_format_to_texture_format(t.format) : TextureFormat(t.format);
-        auto n = take(level_size(f, w, h));
+        SwitchLayout sw{};
+        if (t.target_platform == 38 && !t.platform_blob.empty())
+            sw = switch_layout(t, f);
+        auto n = sw.padded ? sw.padded : take(level_size(f, w, h));
         io::ByteBuffer bytes;
         auto data = t.image_data;
         if (data.empty()) {
+            require(!sw.padded || t.stream.size >= n, "Truncated Switch texture stream");
             bytes = take(take(db.stream(id, t.stream)).read_range(0, n));
+            data = bytes;
+        }
+        if (sw.padded) {
+            bytes = sw.linearize(data);
             data = bytes;
         }
         return take(decode(f, w, h, data, flip));

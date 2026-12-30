@@ -118,7 +118,15 @@ Result<AudioBytes> AudioDecoder::extract(const Sample &s) {
             unsigned bits = std::min(id, 4u) * 8;
             uint64_t bytes = uint64_t(s.frames) * s.channels * (bits / 8);
             range(0, bytes, s.data.size());
-            return take(wav(s.data.first(size_t(bytes)), s.channels, s.frequency, bits, id == 5));
+            auto pcm = s.data.first(size_t(bytes));
+            if (s.codec == Codec::PCM8) {
+                require(bytes <= limit, "Invalid PCM length");
+                std::vector<std::byte> converted(pcm.begin(), pcm.end());
+                for (auto &sample : converted)
+                    sample ^= std::byte{0x80};
+                return take(wav(converted, s.channels, s.frequency, bits));
+            }
+            return take(wav(pcm, s.channels, s.frequency, bits, id == 5));
         }
         require(s.codec == Codec::Vorbis || s.codec == Codec::MPEG || s.codec == Codec::FADPCM,
                 "Unsupported sample codec", ErrorCode::NotSupported);

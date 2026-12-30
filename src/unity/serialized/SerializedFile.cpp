@@ -13,15 +13,21 @@ struct Metadata {
     const std::filesystem::path &origin;
     bool searched = false;
     std::map<std::string, ResourceFile> extracted;
-    void load_extracted(SerializedType &type) {
-        if (origin.empty())
-            return;
-        if (!searched) {
+    TypeTree blob(Bytes bytes) {
+        // The parent cursor has already consumed the entire declared record.
+        io::BinaryReader input(bytes, file.header.endian);
+        auto tree = take(TypeTree::parse(input, format, tree_budget));
+        if (input.remaining())
+            logging::warn("Skipping {} trailing TypeTree bytes", input.remaining());
+        return tree;
+    }
+    TypeTree load_extracted(const Hash128 &hash) {
+        namespace fs = std::filesystem;
+        if (!searched && !origin.empty()) {
             searched = true;
-            namespace fs = std::filesystem;
             auto adjacent = origin;
             adjacent += ".typetreedata";
-            for (auto &path : {adjacent, origin.parent_path() / "AssetBundle.typetreedata"}) {
+            for (const auto &path : {adjacent, origin.parent_path() / "AssetBundle.typetreedata"}) {
                 std::error_code ec;
                 if (!fs::is_regular_file(fs::symlink_status(path, ec)))
                     continue;
@@ -35,33 +41,39 @@ struct Metadata {
                     if (node.path.size() == 32 && node.size <= (16u << 20))
                         extracted.try_emplace(node.path, take(archive->node(i)));
                 }
-                break;
             }
-            if (extracted.empty())
-                logging::warn("No extracted TypeTrees for {}", origin.string());
         }
-        std::string key;
-        constexpr char digits[] = "0123456789abcdef";
-        for (auto byte : type.type_tree_hash) {
+        std::string lower, upper;
+        for (auto byte : hash) {
             auto id = std::to_integer<unsigned>(byte);
-            key += digits[id >> 4];
-            key += digits[id & 15];
+            for (auto digit : {id >> 4, id & 15}) {
+                lower += "0123456789abcdef"[digit];
+                upper += "0123456789ABCDEF"[digit];
+            }
         }
-        if (auto it = extracted.find(key); it != extracted.end()) {
-            auto &file_data = it->second;
-            require(file_data.size() <= tree_budget, "Extracted TypeTree limit");
-            tree_budget -= file_data.size();
-            auto bytes = take(file_data.read_range(0, file_data.size()));
-            io::BinaryReader reader(bytes);
-            type.tree = take(TypeTree::parse(reader, format, tree_budget));
-            require(!reader.remaining(), "Invalid external TypeTree size");
+        auto read = [&](const ResourceFile &data) {
+            require(data.size() <= (16u << 20) && data.size() <= tree_budget,
+                    "Extracted TypeTree limit", ErrorCode::LimitExceeded);
+            tree_budget -= data.size();
+            return blob(take(data.read_range(0, data.size())));
+        };
+        for (const auto &key : {lower, upper})
+            if (auto it = extracted.find(key); it != extracted.end())
+                return read(it->second);
+        if (!origin.empty()) {
+            for (const auto &key : {lower, upper}) {
+                auto path = origin.parent_path() / key;
+                std::error_code ec;
+                if (fs::is_regular_file(fs::symlink_status(path, ec)))
+                    return read(take(ResourceFile::open(path)));
+            }
         }
+        logging::warn("Missing extracted TypeTree {} for {}", lower, origin.string());
+        return {};
     }
-    TypeTree blob(uint32_t size) {
-        io::BinaryReader input(r.bytes(size), file.header.endian);
-        auto tree = take(TypeTree::parse(input, format, tree_budget));
-        require(!input.remaining(), "Incorrect TypeTree blob length");
-        return tree;
+    TypeTree read_tree(const Hash128 &hash) {
+        auto size = r.u32();
+        return size ? blob(r.bytes(size)) : load_extracted(hash);
     }
     void types(bool reference) {
         auto &output = reference ? file.ref_types : file.types;
@@ -82,10 +94,7 @@ struct Metadata {
                 continue;
             if (format >= 23) {
                 t.type_tree_hash = r.hash();
-                if (auto size = r.u32())
-                    t.tree = blob(size);
-                else
-                    load_extracted(t);
+                t.tree = read_tree(t.type_tree_hash);
             } else
                 t.tree = take(TypeTree::parse(r.r, format, tree_budget));
             if (format >= 21) {
@@ -101,6 +110,9 @@ struct Metadata {
     void parse() {
         file.unity_version = format >= 7 ? r.str(256) : "2.5.0f5";
         file.version = UnityVersion::parse(file.unity_version).value_or(UnityVersion{});
+        if (!file.unity_version.empty() && !file.version.major && !file.version.minor &&
+            !file.version.build)
+            logging::warn("Invalid Unity version '{}'", file.unity_version);
         if (format >= 8)
             file.target_platform = r.i32();
         if (format >= 13)
@@ -159,16 +171,37 @@ struct Metadata {
         }
         if (format >= 20)
             types(true);
-        if (format >= 26 && file.enable_type_tree) {
+        if (format >= 23 && file.enable_type_tree) {
             std::map<Hash128, TypeTree> shared;
-            for (auto n = r.count(20, 65536); n; --n) {
-                auto hash = r.hash();
-                require(shared.emplace(hash, blob(r.u32())).second, "Duplicate shared tree");
+            // Before format 26 the table is optional and user information follows directly.
+            bool table = format >= 26;
+            if (!table && r.r.remaining() >= 25) {
+                auto probe = r;
+                auto count = probe.u32();
+                table = count && count <= (probe.r.remaining() - 1) / 20;
             }
-            for (auto *list : {&file.types, &file.ref_types})
-                for (auto &t : *list)
-                    if (!t.tree.references.empty())
-                        take(t.tree.expand(shared, tree_budget));
+            if (table) {
+                for (auto n = r.count(20, 65536); n; --n) {
+                    auto hash = r.hash();
+                    require(shared.emplace(hash, read_tree(hash)).second, "Duplicate shared tree");
+                }
+            }
+            for (auto *list : {&file.types, &file.ref_types}) {
+                for (auto &t : *list) {
+                    if (std::ranges::none_of(t.tree.nodes, [](const auto &node) {
+                            return node.flags & 0x20;
+                        }))
+                        continue;
+                    auto result = t.tree.expand(shared, tree_budget);
+                    if (!result) {
+                        if (result.error().code != ErrorCode::CorruptData)
+                            throw result.error();
+                        logging::warn("Dropping TypeTree for class {}: {}", t.class_id,
+                                      result.error().message);
+                        t.tree = {};
+                    }
+                }
+            }
         }
         file.user_information = r.str(1 << 20);
     }
@@ -217,7 +250,10 @@ Result<SerializedFile> SerializedFile::parse(ResourceFile source, const std::fil
         }
         require(endian <= 1, "Invalid byte order");
         h.endian = endian ? std::endian::big : std::endian::little;
-        Metadata{file, Cursor(input, h.endian), h.version, 128 << 20, origin, false, {}}.parse();
+        if (h.version > 26)
+            logging::warn("Reading serialized format {} using format 26 layout", h.version);
+        Metadata{file, Cursor(input, h.endian), std::min(h.version, 26u), 128 << 20, origin, false, {}}
+            .parse();
         return file;
     });
 }

@@ -4,6 +4,7 @@
 namespace assetstudio::texture {
 class TextureDecoder {
   public:
+    static core::Result<size_t> storage_size(const unity::Texture2D &);
     static core::Result<size_t> level_size(TextureFormat, uint32_t width, uint32_t height);
     static core::Result<DecodedFloatImage> decode_hdr(TextureFormat, uint32_t width, uint32_t height,
                                                        unity::ByteView, bool flip = true);

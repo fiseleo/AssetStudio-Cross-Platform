@@ -825,3 +825,214 @@ TEST(PipelineExporterTest, ExportDirectoryPropagatesTinyIndexLimit) {
     ASSERT_FALSE(report.has_value());
     EXPECT_EQ(report.error().code, ErrorCode::LimitExceeded);
 }
+
+namespace {
+
+void append_minimal_sprite_geometry_v6000(Bytes& out) {
+    put_le<uint32_t>(out, 0); // m_SubMeshes count (48-byte entries)
+    put_le<uint32_t>(out, 0); // vertex data size
+    pad_to(out, 4);
+    append_zeros(out, 4);     // vertex count and legacy channel mask (v>=2018)
+    put_le<uint32_t>(out, 0); // m_Channels count
+    put_le<uint32_t>(out, 0); // index buffer size
+    pad_to(out, 4);
+    put_le<uint32_t>(out, 0); // v>=2018 64-byte block count
+    // v>=6000.5 skip_blend_shapes counts.
+    put_le<uint32_t>(out, 0);
+    put_le<uint32_t>(out, 0);
+    put_le<uint32_t>(out, 0);
+    put_le<uint32_t>(out, 0);
+}
+
+Bytes make_texture_object_v6000(const std::string& name, uint32_t width, uint32_t height,
+                                const Bytes& pixels) {
+    Bytes out;
+    append_aligned_string(out, name);
+    append_zeros(out, 1); // v2020.2 byte; no pre-2023.2 skip for 6000.6
+    pad_to(out, 4);
+    put_le<int32_t>(out, static_cast<int32_t>(width));
+    put_le<int32_t>(out, static_cast<int32_t>(height));
+    put_le<uint32_t>(out, 0); // m_CompleteImageSize
+    put_le<uint32_t>(out, 0); // v2020 skip
+    put_le<int32_t>(out, 4);  // TextureFormat::RGBA32
+    put_le<int32_t>(out, 1);  // mip count
+    append_zeros(out, 3);     // v2.6, v2020, v2019.3 flags
+    pad_to(out, 4);           // v2022.2 align before m_MipmapLimitGroupName
+    append_aligned_string(out, "");
+    append_zeros(out, 1); // v2018.2 flag
+    pad_to(out, 4);
+    append_zeros(out, 4); // v2018.2 skip
+    append_zeros(out, 8);
+    append_zeros(out, 24);
+    append_zeros(out, 4); // v>=3 skip
+    append_zeros(out, 4); // v>=3.5 skip
+    put_le<uint32_t>(out, 0); // empty m_PlatformBlob
+    put_le<uint32_t>(out, static_cast<uint32_t>(pixels.size()));
+    out.insert(out.end(), pixels.begin(), pixels.end());
+    pad_to(out, 4);
+    return out;
+}
+
+Bytes make_sprite_object_v6000(const std::string& name,
+                               const std::array<uint8_t, 24>& render_data_key,
+                               int64_t atlas_path_id, int64_t texture_path_id,
+                               const std::array<float, 4>& texture_rect) {
+    Bytes out;
+    append_aligned_string(out, name);
+    for (const float value : std::array<float, 4>{1.0f, 1.0f, 7.0f, 7.0f})
+        put_le<float>(out, value);
+    for (const float value : std::array<float, 2>{0.0f, 0.0f}) put_le<float>(out, value);
+    for (int i = 0; i < 4; ++i) put_le<float>(out, 0.0f);
+    put_le<float>(out, 100.0f);
+    for (const float value : std::array<float, 2>{0.5f, 0.5f}) put_le<float>(out, value);
+    put_le<uint32_t>(out, 0); // skip(4)
+    pad_to(out, 4);
+    out.insert(out.end(), render_data_key.begin(), render_data_key.end());
+    put_le<uint32_t>(out, 0); // m_SpriteBone/string list
+    put_le<int32_t>(out, 0);
+    put_le<int64_t>(out, atlas_path_id);
+    put_le<int32_t>(out, 0);
+    put_le<int64_t>(out, texture_path_id);
+    put_le<int32_t>(out, 0);
+    put_le<int64_t>(out, 0); // alpha texture pointer
+    put_le<uint32_t>(out, 0); // secondary texture count
+    append_minimal_sprite_geometry_v6000(out);
+    for (const float value : texture_rect) put_le<float>(out, value);
+    append_zeros(out, 16); // textureRectOffset, atlasRectOffset
+    put_le<uint32_t>(out, 0); // settingsRaw
+    append_zeros(out, 16);    // uvTransform
+    put_le<float>(out, 1.0f); // downscaleMultiplier
+    return out;
+}
+
+Bytes make_sprite_atlas_object_v6000(const std::string& name,
+                                     const std::array<uint8_t, 24>& sprite_key,
+                                     const std::array<uint8_t, 24>& decoy_key,
+                                     int64_t decoy_texture_id, int64_t target_texture_id,
+                                     const std::array<float, 4>& target_rect) {
+    Bytes out;
+    append_aligned_string(out, name);
+    put_le<uint32_t>(out, 2); // m_RenderDataMap count
+    // First entry is skipped; its SecondarySpriteTexture uses an aligned name and
+    // its 6000.6 spriteInstanceData block must also be skipped wholesale.
+    out.insert(out.end(), decoy_key.begin(), decoy_key.end());
+    put_le<int32_t>(out, 0);
+    put_le<int64_t>(out, decoy_texture_id);
+    append_zeros(out, 12);
+    append_zeros(out, 56);
+    put_le<uint32_t>(out, 1); // m_SecondarySpriteTextures count
+    put_le<int32_t>(out, 0);
+    put_le<int64_t>(out, 0);
+    append_aligned_string(out, "SecondaryName");
+    append_aligned_string(out, "SpriteInstance");
+    append_zeros(out, 48);
+    append_minimal_sprite_geometry_v6000(out);
+    put_le<uint32_t>(out, 0); // bones count
+    put_le<uint32_t>(out, 0); // shapes count
+    // Second entry matches the sprite key and supplies its texture and crop rect.
+    out.insert(out.end(), sprite_key.begin(), sprite_key.end());
+    put_le<int32_t>(out, 0);
+    put_le<int64_t>(out, target_texture_id);
+    append_zeros(out, 12);
+    for (const float value : target_rect) put_le<float>(out, value);
+    return out;
+}
+
+} // namespace
+
+TEST(PipelineExporterTest, SpriteAtlasCropsSecondEntryAfterSecondaryAndInstanceData) {
+    TempDir temp;
+    ASSERT_FALSE(temp.path.empty());
+    constexpr uint32_t width = 8, height = 8;
+    Bytes texture_a(4 * 4 * 4);
+    for (size_t i = 0; i < texture_a.size(); i += 4) {
+        texture_a[i] = 200;
+        texture_a[i + 1] = 10;
+        texture_a[i + 2] = 20;
+        texture_a[i + 3] = 255;
+    }
+    Bytes texture_b(static_cast<size_t>(width) * height * 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t i = (static_cast<size_t>(y) * width + x) * 4;
+            texture_b[i] = static_cast<uint8_t>(x * 10);
+            texture_b[i + 1] = static_cast<uint8_t>(y * 10);
+            texture_b[i + 2] = static_cast<uint8_t>((x + y) * 5);
+            texture_b[i + 3] = 255;
+        }
+    }
+    std::array<uint8_t, 24> target_key{};
+    std::array<uint8_t, 24> decoy_key{};
+    for (size_t i = 0; i < target_key.size(); ++i) {
+        target_key[i] = static_cast<uint8_t>(0x80 + i);
+        decoy_key[i] = static_cast<uint8_t>(0x10 + i);
+    }
+    const std::array<float, 4> sprite_texture_rect{0.0f, 0.0f, 1.0f, 1.0f};
+    const std::array<float, 4> target_rect{2.0f, 3.0f, 4.0f, 2.0f};
+    const Bytes texture_a_object = make_texture_object_v6000("DecoyTexture", 4, 4, texture_a);
+    const Bytes texture_b_object =
+        make_texture_object_v6000("TargetTexture", width, height, texture_b);
+    const Bytes atlas_object = make_sprite_atlas_object_v6000(
+        "MyAtlas", target_key, decoy_key, 1, 2, target_rect);
+    const Bytes sprite_object = make_sprite_object_v6000(
+        "MySprite", target_key, 20, 1, sprite_texture_rect);
+    const Bytes bytes = build_serialized(
+        "6000.6.0a3", 5,
+        {{1, 28, texture_a_object},
+         {2, 28, texture_b_object},
+         {20, 687078895, atlas_object},
+         {30, 213, sprite_object}});
+    const fs::path path = temp.path / "sprite_atlas.assets";
+    write_file(path, bytes);
+
+    unity::AssetDatabase db(core::MemoryBudget(64u << 20));
+    auto loaded = db.load(path);
+    ASSERT_TRUE(loaded) << loaded.error().message;
+    const unity::AssetRecord* sprite_record = nullptr;
+    for (const auto& record : db.records())
+        if (record.class_id == 213) sprite_record = &record;
+    ASSERT_NE(sprite_record, nullptr);
+    auto sprite_object_result = db.object(sprite_record->asset_id);
+    ASSERT_TRUE(sprite_object_result) << sprite_object_result.error().message;
+    ASSERT_TRUE(std::holds_alternative<unity::Sprite>((*sprite_object_result)->value));
+    const auto& sprite = std::get<unity::Sprite>((*sprite_object_result)->value);
+    EXPECT_TRUE(sprite.has_texture_rect);
+    EXPECT_EQ(sprite.texture_rect, sprite_texture_rect);
+    EXPECT_EQ(sprite.render_data_key,
+              std::vector<uint8_t>(target_key.begin(), target_key.end()));
+
+    auto preview = exp::PipelineExporter::preview(db, *sprite_record);
+    ASSERT_TRUE(preview) << preview.error().message;
+    EXPECT_EQ(preview->width, 4u);
+    EXPECT_EQ(preview->height, 2u);
+    auto pixel_at_xy = [&](uint32_t x, uint32_t y) {
+        const size_t i = (static_cast<size_t>(y) * preview->width + x) * 4;
+        return std::array<uint8_t, 4>{preview->rgba[i], preview->rgba[i + 1],
+                                      preview->rgba[i + 2], preview->rgba[i + 3]};
+    };
+    for (uint32_t oy = 0; oy < 2; ++oy) {
+        const uint32_t raw_y = 3 + 2 - 1 - oy;
+        for (uint32_t ox = 0; ox < 4; ++ox) {
+            const uint32_t x = 2 + ox;
+            const std::array<uint8_t, 4> expected{
+                static_cast<uint8_t>(x * 10), static_cast<uint8_t>(raw_y * 10),
+                static_cast<uint8_t>((x + raw_y) * 5), 255};
+            EXPECT_EQ(pixel_at_xy(ox, oy), expected) << "pixel (" << ox << ", " << oy << ")";
+        }
+    }
+
+    exp::ExportOptions options;
+    options.output_dir = temp.path / "out";
+    options.format = "png";
+    options.type_filter = "Sprite";
+    options.threads = 1;
+    options.io_threads = 1;
+    options.memory_limit_bytes = 32u << 20;
+    auto report = exp::PipelineExporter::run(db, options);
+    ASSERT_TRUE(report) << report.error().message;
+    EXPECT_EQ(report->exported, 1u);
+    EXPECT_EQ(report->failed, 0u);
+    const fs::path output_path = options.output_dir / "Sprite" / "MySprite.png";
+    ASSERT_TRUE(fs::is_regular_file(output_path));
+    EXPECT_TRUE(validate_png(output_path, 4, 2));
+}

@@ -513,11 +513,19 @@ ResourceFile AssetDatabase::resolve_source(uint64_t id, const StreamingInfo *str
     const auto &source = records_[id - 1].source_file;
     const auto &route = std::prev(routes_.upper_bound(id))->second;
     auto leaf = [](std::string_view name) { return name.substr(name.find_last_of("/\\") + 1); };
-    std::string_view name;
+    std::vector<std::string> candidates;
     if (stream) {
-        name = leaf(stream->path);
-        require(!stream->path.contains(char(0)) && resource(name) && !name.contains(':'),
+        auto name = leaf(stream->path);
+        require(!name.empty() && name != "." && !name.contains("..") && !name.contains(':') &&
+                    !stream->path.contains(char(0)),
                 "Invalid resource name");
+        if (!resource(name)) {
+            auto class_id = records_[id - 1].class_id;
+            bool media = class_id == 83 || class_id == 329;
+            candidates.emplace_back(std::string(name) + (media ? ".resource" : ".resS"));
+            candidates.emplace_back(std::string(name) + (media ? ".resS" : ".resource"));
+        }
+        candidates.emplace_back(name);
     }
     // Sibling nodes share the same block cache. Keep only the current archive chain.
     ResourceFile data;
@@ -541,21 +549,28 @@ ResourceFile AssetDatabase::resolve_source(uint64_t id, const StreamingInfo *str
             cache.route.resize(cache.readers.size());
             cache.route[depth] = route[depth];
             auto &bundle = *cache.readers[depth];
-            if (stream)
+            data = take(bundle.node(route[depth]));
+        }
+        for (const auto &name : candidates) {
+            for (size_t depth = 0; depth < route.size(); ++depth) {
+                const auto &bundle = *cache.readers[depth];
                 for (size_t i = 0; i < bundle.nodes.size(); ++i)
                     if (leaf(bundle.nodes[i].path) == name)
                         return take(stream->resolve(take(bundle.node(i))));
-            data = take(bundle.node(route[depth]));
+            }
         }
     }
     if (!stream)
         return route.empty() ? take(ResourceFile::open(source, files_)) : data;
     // Never follow directory components supplied by an asset.
-    auto sibling = fs::path(source).parent_path() / fs::path(name);
-    if (name == ".resS")
-        sibling = source + ".resS";
-    require(fs::is_regular_file(fs::symlink_status(sibling)), "Resource not found", ErrorCode::NotFound);
-    return take(stream->resolve(take(ResourceFile::open(sibling, files_))));
+    for (const auto &name : candidates) {
+        auto sibling = name == ".resS" ? fs::path(source + ".resS")
+                                       : fs::path(source).parent_path() / name;
+        std::error_code ec;
+        if (fs::is_regular_file(fs::symlink_status(sibling, ec)))
+            return take(stream->resolve(take(ResourceFile::open(sibling, files_))));
+    }
+    throw Error{ErrorCode::NotFound, "Resource not found"};
 }
 Result<ResourceFile> AssetDatabase::stream(uint64_t id, const StreamingInfo &stream) const {
     return checked([&] {

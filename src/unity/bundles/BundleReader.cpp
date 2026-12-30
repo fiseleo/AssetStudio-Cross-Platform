@@ -1,5 +1,6 @@
 #include "BundleReader.hpp"
 #include "unity/Parse.hpp"
+#include "unity/versions/UnityVersion.hpp"
 #include <list>
 #include <mutex>
 #ifndef _WIN32
@@ -271,54 +272,78 @@ Result<BundleReader> BundleReader::open(ResourceFile file, MemoryBudget budget, 
             r.skip(1);
         if (h.version >= 7)
             r.align(16);
-        uint64_t start = r.r.pos();
+        const auto header_end = r.r.pos();
+        size_t padding = 0;
+        if (h.version == 6 && fs_format && !(h.flags & 0x80) && h.flags != 0x40 &&
+            UnityVersion::parse(h.unity_revision).value_or(UnityVersion{}).at_least(2019, 4)) {
+            auto length = (16 - header_end % 16) % 16;
+            if (length <= r.r.remaining() &&
+                std::ranges::all_of(r.bytes(length), [](std::byte b) { return b == std::byte{}; }))
+                padding = length;
+        }
         require(h.size <= file.size() && h.compressed_info_size <= info_limit &&
                     h.uncompressed_info_size <= info_limit,
                 "Invalid archive size");
-        range(start, h.compressed_info_size, h.size);
-        bool at_end = h.flags & 0x80;
-        auto end = at_end ? h.size - h.compressed_info_size : h.size;
-        auto info_charge =
-            take(budget.try_acquire(size_t(h.compressed_info_size) + h.uncompressed_info_size));
-        auto packed = take(file.read_range(at_end ? end : start, h.compressed_info_size));
-        if (!at_end)
-            start += h.compressed_info_size;
-        if (h.flags & 0x200)
-            start = (start + 15) & ~uint64_t(15);
-        range(start, 0, end);
-        auto bytes = take(compression::decompress(take(unity_codec(h.flags)), packed,
-                                                  h.uncompressed_info_size, info_limit));
-        Cursor dir(bytes, std::endian::big);
-        dir.skip(16);
-        const auto payload_start = start;
-        uint64_t total = 0;
-        for (auto n = dir.count(h.version >= 9 ? 18 : 10); n; --n) {
-            StorageBlock b{dir.u32(), dir.u32(), dir.get<uint16_t>(), total, start};
-            if (h.version >= 9) {
-                auto relative = dir.get<uint64_t>();
-                range(payload_start, relative, end);
-                b.file_offset = payload_start + relative;
+        auto read_directory = [&](uint64_t offset) {
+            uint64_t start = offset;
+            range(start, h.compressed_info_size, h.size);
+            bool at_end = h.flags & 0x80;
+            auto end = at_end ? h.size - h.compressed_info_size : h.size;
+            auto info_charge =
+                take(budget.try_acquire(size_t(h.compressed_info_size) + h.uncompressed_info_size));
+            auto packed = take(file.read_range(at_end ? end : start, h.compressed_info_size));
+            if (!at_end)
+                start += h.compressed_info_size;
+            if (h.flags & 0x200)
+                start = (start + 15) & ~uint64_t(15);
+            range(start, 0, end);
+            auto bytes = take(compression::decompress(take(unity_codec(h.flags)), packed,
+                                                      h.uncompressed_info_size, info_limit));
+            Cursor dir(bytes, std::endian::big);
+            dir.skip(16);
+            const auto payload_start = start;
+            uint64_t total = 0;
+            for (auto n = dir.count(h.version >= 9 ? 18 : 10); n; --n) {
+                StorageBlock b{dir.u32(), dir.u32(), dir.get<uint16_t>(), total, start};
+                if (h.version >= 9) {
+                    auto relative = dir.get<uint64_t>();
+                    range(payload_start, relative, end);
+                    b.file_offset = payload_start + relative;
+                }
+                auto codec = take(unity_codec(b.flags));
+                require(b.uncompressed_size && b.compressed_size && b.file_offset >= start,
+                        "Invalid storage block");
+                if (codec == CompressionType::None)
+                    require(b.compressed_size == b.uncompressed_size, "Raw size mismatch");
+                else
+                    require(b.uncompressed_size <= compression::default_limit &&
+                                b.compressed_size <= compression::default_limit,
+                            "Oversized compressed block");
+                range(b.file_offset, b.compressed_size, end);
+                start = b.file_offset + b.compressed_size;
+                total += b.uncompressed_size;
+                blocks->push_back(b);
             }
-            auto codec = take(unity_codec(b.flags));
-            require(b.uncompressed_size && b.compressed_size && b.file_offset >= start,
-                    "Invalid storage block");
-            if (codec == CompressionType::None)
-                require(b.compressed_size == b.uncompressed_size, "Raw size mismatch");
-            else
-                require(b.uncompressed_size <= compression::default_limit &&
-                            b.compressed_size <= compression::default_limit,
-                        "Oversized compressed block");
-            range(b.file_offset, b.compressed_size, end);
-            start = b.file_offset + b.compressed_size;
-            total += b.uncompressed_size;
-            blocks->push_back(b);
+            for (auto n = dir.count(21, 100000); n; --n) {
+                DirectoryNode node{dir.get<uint64_t>(), dir.get<uint64_t>(), dir.u32(), dir.str()};
+                range(node.offset, node.size, total);
+                nodes.push_back(std::move(node));
+            }
+            if (padding && offset == header_end)
+                require(!dir.r.remaining(), "Incomplete unpadded directory");
+            result.data_ = storage(file, blocks, total, budget, cache_bytes, result.stats_);
+        };
+        // An unpadded directory can itself start with a zero-filled hash.
+        if (padding) {
+            try {
+                read_directory(header_end);
+                return result;
+            } catch (const Error &) {
+                blocks->clear();
+                nodes.clear();
+            }
         }
-        for (auto n = dir.count(21, 100000); n; --n) {
-            DirectoryNode node{dir.get<uint64_t>(), dir.get<uint64_t>(), dir.u32(), dir.str()};
-            range(node.offset, node.size, total);
-            nodes.push_back(std::move(node));
-        }
-        result.data_ = storage(file, blocks, total, budget, cache_bytes, result.stats_);
+        read_directory(header_end + padding);
         return result;
     });
 }

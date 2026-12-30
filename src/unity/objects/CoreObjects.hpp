@@ -20,6 +20,8 @@ struct Texture2D : NamedObject {
     StreamingInfo stream;
     int32_t depth = 1;
     bool graphics_format = false;
+    std::vector<uint8_t> platform_blob;
+    int32_t target_platform = 0;
 };
 struct Sprite : NamedObject {
     std::array<float, 4> rect{}, border{};
@@ -27,16 +29,61 @@ struct Sprite : NamedObject {
     float pixels_to_units = 0;
     PPtr<> atlas;
     PPtr<Texture2D> texture;
+    PPtr<> alpha_texture;
+    std::array<float, 4> texture_rect{};
+    bool has_texture_rect = false;
+    uint32_t settings_raw = 0;
+    float downscale_multiplier = 1.0f;
+    std::vector<uint8_t> render_data_key;
+};
+struct PackedIntVector {
+    uint32_t num_items = 0;
+    ByteView data;
+    uint8_t bit_size = 0;
+};
+struct PackedFloatVector : PackedIntVector {
+    float range = 0, start = 0;
+};
+struct PackedQuatVector {
+    uint32_t num_items = 0;
+    ByteView data;
+};
+struct CompressedMesh {
+    PackedFloatVector vertices, uv, bind_poses, normals, tangents, float_colors;
+    PackedIntVector weights, normal_signs, tangent_signs, bone_indices, triangles, colors;
+    uint32_t uv_info = 0;
 };
 struct Mesh : NamedObject {
     uint32_t sub_mesh_count = 0, vertex_count = 0, index_format = 0;
     ByteView index_buffer, vertex_buffer;
     StreamingInfo stream;
+    CompressedMesh compressed_mesh;
+    ByteView sub_meshes, channels, blend_shapes, bind_poses, skin;
+};
+using ShaderTable = std::vector<std::vector<uint32_t>>;
+struct ShaderSubProgram {
+    uint32_t blob_index = 0;
+    int gpu_type = 0, hardware_tier = 0;
+};
+struct SerializedProgram {
+    std::string stage;
+    std::vector<ShaderSubProgram> sub_programs;
+    std::vector<std::vector<ShaderSubProgram>> player_sub_programs;
+    ShaderTable parameter_blob_indices;
+};
+struct ShaderPass {
+    std::string name;
+    int32_t type = 0;
+    std::vector<SerializedProgram> programs;
 };
 struct Shader : NamedObject {
     std::vector<std::string> properties;
     uint32_t sub_shader_count = 0;
     ByteView script, compressed_blob;
+    std::vector<ShaderPass> passes;
+    std::vector<uint32_t> platforms;
+    ShaderTable offsets, compressed_lengths, decompressed_lengths;
+    bool segmented = false;
 };
 struct Material : NamedObject {
     PPtr<Shader> shader;
@@ -45,6 +92,7 @@ struct Material : NamedObject {
 };
 struct AudioClip : NamedObject {
     int32_t channels = 0, frequency = 0, bits_per_sample = 0, format = 0;
+    int32_t sound_type = 0; // Pre-5 FMODSoundType
     float length = 0;
     StreamingInfo stream;
     ByteView audio_data;

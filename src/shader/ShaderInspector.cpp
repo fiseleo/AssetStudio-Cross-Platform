@@ -1,6 +1,7 @@
 #include "ShaderInspector.hpp"
 #include "ShaderDecompiler.hpp"
 #include "unity/Parse.hpp"
+#include <set>
 namespace assetstudio::shader {
 using namespace unity::detail;
 using Json = nlohmann::json;
@@ -50,41 +51,58 @@ Json info(const unity::Shader &s) {
         j["script"] = blob(s.script);
     return j;
 }
-std::vector<unsigned> table(unity::FieldView f, bool nested, std::endian endian) {
-    Cursor r(f.data, endian);
-    std::vector<unsigned> out;
-    for (auto n = r.count(4, 4096); n; n--) {
-        auto len = nested ? r.count(4, 4096) : 1u;
-        require(out.size() + len <= 4096, "Shader table too large");
-        while (len--)
-            out.push_back(r.u32());
+// ShaderCompilerPlatform IDs differ from BuildTarget IDs.
+bool supports(unsigned platform, int gpu) {
+    switch (platform) {
+    case 0: return gpu == 1;
+    case 1: return gpu >= 9 && gpu <= 12;
+    case 4: return gpu >= 15 && gpu <= 22;
+    case 5: return gpu == 5;
+    case 8: return gpu == 13 || gpu == 14;
+    case 9: return gpu >= 2 && gpu <= 4;
+    case 14: return gpu == 23 || gpu == 24;
+    case 15: return gpu >= 6 && gpu <= 8;
+    case 18: return gpu == 25;
+    case 24: return gpu == 32;
+    default:
+        return gpu >= 26 && gpu <= 30 &&
+               (platform == 2 || platform == 3 || (platform >= 10 && platform <= 12) ||
+                platform == 16 || platform == 17 || (platform >= 19 && platform <= 23));
     }
-    return out;
 }
-void passes(const unity::CoreObject &o, unity::FieldView f, Json &j) {
-    auto &nodes = o.reader.file().tree(o.reader.info())->nodes;
-    auto start = std::ranges::find(nodes, "m_SubShaders", &unity::TypeTreeNode::name);
-    require(start != nodes.end(), "Missing shader layout");
-    unity::TypeTree tree;
-    for (auto it = start; it != nodes.end() && (it == start || it->level > start->level); ++it) {
-        tree.nodes.push_back(*it);
-        tree.nodes.back().level -= start->level;
-    }
-    auto shaders = take(
-        unity::TypeTreeSerializer::dump(tree, io::BinaryReader(f.data, o.reader.file().header.endian)));
-    for (auto &shader : shaders)
-        if (shader.contains("m_Passes"))
-            for (auto &pass : shader["m_Passes"]) {
-                Json item = {{"name", pass.value("m_Name", "")}, {"type", pass.value("m_Type", 0)}};
-                for (auto &[stage, program] : pass.items())
-                    if (program.contains("m_SubPrograms"))
-                        for (auto &sub : program["m_SubPrograms"]) {
-                            item["programs"].push_back({{"stage", stage},
-                                                        {"blob_index", sub.value("m_BlobIndex", 0u)},
-                                                        {"gpu_type", sub.value("m_GpuProgramType", 0)}});
-                        }
-                j["passes"].push_back(std::move(item));
+using Parameters = std::set<std::pair<int, uint32_t>>;
+Parameters passes(const unity::Shader &s, Json &j) {
+    Parameters parameters;
+    for (const auto &pass : s.passes) {
+        Json item = {{"name", pass.name}, {"type", pass.type}};
+        for (const auto &p : pass.programs) {
+            auto append = [&](const unity::ShaderSubProgram &sub, bool player) {
+                item["programs"].push_back({{"stage", p.stage}, {"blob_index", sub.blob_index},
+                                            {"gpu_type", sub.gpu_type}, {"hardware_tier", sub.hardware_tier},
+                                            {"player", player}});
+            };
+            for (const auto &sub : p.sub_programs)
+                append(sub, false);
+            for (const auto &tier : p.player_sub_programs)
+                for (const auto &sub : tier)
+                    append(sub, true);
+            for (size_t t = 0; t < p.parameter_blob_indices.size(); ++t) {
+                const auto &row = p.parameter_blob_indices[t];
+                for (size_t k = 0; k < row.size(); ++k) {
+                    int platform = -1;
+                    if (t < p.player_sub_programs.size() && k < p.player_sub_programs[t].size()) {
+                        auto gpu = p.player_sub_programs[t][k].gpu_type;
+                        auto it = std::ranges::find_if(s.platforms, [&](auto id) { return supports(id, gpu); });
+                        if (it != s.platforms.end())
+                            platform = int(it - s.platforms.begin());
+                    }
+                    parameters.emplace(platform, row[k]);
+                }
             }
+        }
+        j["passes"].push_back(std::move(item));
+    }
+    return parameters;
 }
 Json program(Bytes b) {
     Cursor r(b);
@@ -106,98 +124,83 @@ Json program(Bytes b) {
     j["type"] = type;
     return j;
 }
-void programs(Bytes b, bool segmented, Json &j) {
-    auto parsed = checked([&] {
-        Cursor r(b);
-        auto count = r.count(segmented ? 12 : 8, 65536);
-        require(count != 0, "Empty program table");
-        Json entries = Json::array();
-        size_t used = 0;
-        for (unsigned i = 0; i < count; i++) {
-            auto offset = r.u32(), len = r.u32();
-            if (segmented && r.u32() != 0)
-                continue;
-            range(offset, len, b.size());
-            used += len;
-            require(used <= b.size(), "Invalid program ranges");
-            auto bytes = b.subspan(offset, len);
-            auto sub = checked([&] { return program(bytes); });
-            if (sub) {
-                (*sub)["index"] = i;
-                entries.push_back(std::move(*sub));
-            }
+void programs(const unity::Shader &s, size_t platform, const std::vector<compression::Buffer> &segments,
+              const Parameters &parameters, Json &j) {
+    if (segments.empty() || segments.front().empty())
+        return;
+    Cursor r(segments.front());
+    auto count = r.count(s.segmented ? 12 : 8, 65536);
+    std::vector<size_t> used(segments.size());
+    for (unsigned i = 0; i < count; ++i) {
+        auto offset = r.u32(), len = r.u32();
+        auto segment = s.segmented ? r.u32() : 0;
+        if (parameters.contains({-1, i}) || parameters.contains({int(platform), i}))
+            continue;
+        require(segment < segments.size(), "Invalid shader segment");
+        Bytes data = segments[segment];
+        range(offset, len, data.size());
+        range(used[segment], len, data.size());
+        used[segment] += len;
+        auto sub = checked([&] { return program(data.subspan(offset, len)); });
+        if (!sub)
+            continue;
+        (*sub)["index"] = i;
+        (*sub)["platform_index"] = platform;
+        if (!s.platforms.empty())
+            (*sub)["platform"] = s.platforms[platform];
+        (*sub)["segment"] = segment;
+        j["subprograms"].push_back(std::move(*sub));
+    }
+}
+Json inspect_shader(const unity::Shader &s, size_t limit) {
+    auto j = info(s);
+    auto parameters = passes(s, j);
+    if (s.offsets.empty() && !s.compressed_blob.empty() && parameters.empty())
+        j["subprograms"].push_back(blob(s.compressed_blob));
+    require(s.offsets.size() == s.compressed_lengths.size() &&
+                s.offsets.size() == s.decompressed_lengths.size() &&
+                (s.platforms.empty() || s.platforms.size() == s.offsets.size()),
+            "Shader platform count mismatch");
+    for (size_t p = 0; p < s.offsets.size(); ++p) {
+        const auto &offsets = s.offsets[p];
+        const auto &sizes = s.compressed_lengths[p];
+        const auto &decoded = s.decompressed_lengths[p];
+        require(offsets.size() == sizes.size() && sizes.size() == decoded.size(),
+                "Shader segment count mismatch");
+        std::vector<compression::Buffer> segments(offsets.size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            range(offsets[i], sizes[i], s.compressed_blob.size());
+            require(decoded[i] <= limit, "Shader decompression limit", ErrorCode::LimitExceeded);
+            limit -= decoded[i];
+            if (decoded[i])
+                segments[i] = take(compression::decompress(compression::CompressionType::LZ4,
+                    s.compressed_blob.subspan(offsets[i], sizes[i]), decoded[i]));
         }
-        require(!entries.empty(), "No programs");
-        return entries;
-    });
-    if (parsed)
-        for (auto &entry : *parsed)
-            j["subprograms"].push_back(std::move(entry));
-    else
-        j["subprograms"].push_back(blob(b));
+        programs(s, p, segments, parameters, j);
+    }
+    return j;
 }
 } // namespace
 Result<size_t> ShaderInspector::decoded_size(const unity::CoreObject &o) {
     return checked([&] {
-        const auto &file = o.reader.file();
-        auto tree = file.tree(o.reader.info());
         size_t bytes = 0;
-        if (tree && !tree->nodes.empty()) {
-            for (auto f : take(unity::TypeTreeSerializer::fields(*tree, o.reader.reader()))) {
-                if (f.name != "decompressedLengths")
-                    continue;
-                for (auto n : table(f, file.version.at_least(2019, 3), file.header.endian)) {
-                    range(bytes, n, compression::default_limit);
-                    bytes += n;
-                }
+        for (const auto &row : std::get<unity::Shader>(o.value).decompressed_lengths)
+            for (auto n : row) {
+                range(bytes, n, compression::default_limit);
+                bytes += n;
             }
-        }
         return bytes;
     });
 }
 Result<Json> ShaderInspector::inspect(const unity::Shader &s) {
-    return checked([&] {
-        auto j = info(s);
-        if (!s.compressed_blob.empty())
-            j["subprograms"].push_back(blob(s.compressed_blob));
-        return j;
-    });
+    return checked([&] { return inspect_shader(s, 64u << 20); });
 }
 Result<Json> ShaderInspector::inspect(const unity::CoreObject &o, size_t limit) {
     return checked([&] {
-        auto &s = std::get<unity::Shader>(o.value);
-        auto j = info(s);
-        auto &file = o.reader.file();
-        auto tree = file.tree(o.reader.info());
-        std::vector<unsigned> offsets, sizes, decoded;
-        bool nested = file.version.at_least(2019, 3);
-        if (tree && !tree->nodes.empty())
-            for (auto f : take(unity::TypeTreeSerializer::fields(*tree, o.reader.reader()))) {
-                if (f.name == "m_SubShaders")
-                    passes(o, f, j);
-                if (f.name == "offsets")
-                    offsets = table(f, nested, file.header.endian);
-                if (f.name == "compressedLengths")
-                    sizes = table(f, nested, file.header.endian);
-                if (f.name == "decompressedLengths")
-                    decoded = table(f, nested, file.header.endian);
-            }
-        require(offsets.size() == sizes.size() && sizes.size() == decoded.size(),
-                "Shader table length mismatch");
-        for (size_t i = 0; i < offsets.size(); i++) {
-            range(offsets[i], sizes[i], s.compressed_blob.size());
-            require(decoded[i] <= limit, "Shader decompression limit");
-            limit -= decoded[i];
-            if (!decoded[i])
-                continue;
-            auto bytes = take(compression::decompress(compression::CompressionType::LZ4,
-                                                      s.compressed_blob.subspan(offsets[i], sizes[i]),
-                                                      decoded[i]));
-            programs(bytes, file.version.at_least(2019, 3), j);
-        }
-        if (offsets.empty() && !s.compressed_blob.empty())
-            j["subprograms"].push_back(blob(s.compressed_blob));
-        if ((!tree || tree->nodes.empty()) && s.script.empty())
+        const auto &s = std::get<unity::Shader>(o.value);
+        auto j = inspect_shader(s, limit);
+        auto tree = o.reader.file().tree(o.reader.info());
+        if ((!tree || tree->nodes.empty()) && s.script.empty() && s.offsets.empty())
             j["serialized_blob"] = blob(o.reader.raw());
         return j;
     });

@@ -250,6 +250,7 @@ struct FsOptions {
     uint32_t version = 8;
     compression::CompressionType info_codec = compression::CompressionType::None;
     bool info_at_end = false;
+    bool header_padding = false;
     bool padding = false;
     std::string unity_version = "5.x.x";
     std::string unity_revision = "2022.3.10f1";
@@ -326,7 +327,7 @@ BuiltFs build_unityfs(const FsOptions& opt, std::span<const RawBlock> blocks,
     put_be32(header, static_cast<uint32_t>(directory.size()));
     const auto flags_field_offset = header.size();
     put_be32(header, flags);
-    if (opt.version >= 7) align_to(header, 16);
+    if (opt.version >= 7 || (opt.version == 6 && opt.header_padding)) align_to(header, 16);
 
     uint64_t payload_size = 0;
     for (const auto& block : blocks) payload_size += static_cast<uint64_t>(block.stored.size());
@@ -2730,4 +2731,406 @@ TEST(RealTestdataTest, LoadsWebBundlesRealFixture) {
         break;
     }
     EXPECT_TRUE(found_nested);
+}
+
+namespace {
+
+unity::Hash128 test_hash(uint8_t start) {
+    unity::Hash128 hash{};
+    for (std::size_t i = 0; i < hash.size(); ++i)
+        hash[i] = static_cast<std::byte>(static_cast<uint8_t>(start + i));
+    return hash;
+}
+
+std::string hex_upper(const unity::Hash128& hash) {
+    constexpr char digits[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(32);
+    for (const auto byte : hash) {
+        const auto value = std::to_integer<unsigned>(byte);
+        out.push_back(digits[value >> 4]);
+        out.push_back(digits[value & 15]);
+    }
+    return out;
+}
+
+void append_hash(ByteVec& out, const unity::Hash128& hash) {
+    out.insert(out.end(), hash.begin(), hash.end());
+}
+
+struct ModernTypeSpec {
+    int32_t class_id = 1;
+    unity::Hash128 hash{};
+    std::optional<ByteVec> tree;
+};
+
+struct ModernSharedSpec {
+    unity::Hash128 hash{};
+    std::optional<ByteVec> tree;
+};
+
+ByteVec build_modern_serialized(uint32_t format, std::string_view unity_version,
+                                std::span<const ModernTypeSpec> types,
+                                std::span<const ModernSharedSpec> shared = {}) {
+    ByteVec metadata;
+    put_cstr(metadata, unity_version);
+    put_le_i32(metadata, 5);
+    metadata.push_back(std::byte{1}); // enable_type_tree
+    put_le32(metadata, static_cast<uint32_t>(types.size()));
+    for (const auto& type : types) {
+        put_le_i32(metadata, type.class_id);
+        metadata.push_back(std::byte{0}); // stripped
+        put_le_i16(metadata, -1);
+        append_zeros(metadata, 16); // old type hash
+        append_hash(metadata, type.hash);
+        if (type.tree) {
+            put_le32(metadata, static_cast<uint32_t>(type.tree->size()));
+            metadata.insert(metadata.end(), type.tree->begin(), type.tree->end());
+        } else {
+            put_le32(metadata, 0);
+        }
+        put_le32(metadata, 0); // type dependencies
+    }
+    put_le32(metadata, 0); // objects
+    put_le32(metadata, 0); // scripts
+    put_le32(metadata, 0); // externals
+    put_le32(metadata, 0); // reference types
+    if (format >= 26) {
+        put_le32(metadata, static_cast<uint32_t>(shared.size()));
+        for (const auto& entry : shared) {
+            append_hash(metadata, entry.hash);
+            if (entry.tree) {
+                put_le32(metadata, static_cast<uint32_t>(entry.tree->size()));
+                metadata.insert(metadata.end(), entry.tree->begin(), entry.tree->end());
+            } else {
+                put_le32(metadata, 0);
+            }
+        }
+    }
+    put_cstr(metadata, ""); // user information
+
+    const uint64_t data_offset = align_up(48 + static_cast<uint64_t>(metadata.size()), 16);
+    const uint64_t file_size = data_offset;
+    ByteVec bytes;
+    put_be32(bytes, static_cast<uint32_t>(metadata.size()));
+    put_be32(bytes, static_cast<uint32_t>(file_size));
+    put_be32(bytes, format);
+    put_be32(bytes, static_cast<uint32_t>(data_offset));
+    bytes.push_back(std::byte{0});
+    append_zeros(bytes, 3);
+    put_be32(bytes, static_cast<uint32_t>(metadata.size()));
+    put_be64(bytes, file_size);
+    put_be64(bytes, data_offset);
+    append_zeros(bytes, 8);
+    bytes.insert(bytes.end(), metadata.begin(), metadata.end());
+    bytes.resize(static_cast<std::size_t>(data_offset), std::byte{0});
+    return bytes;
+}
+
+} // namespace
+
+TEST(UnityFsSyntheticTest, LoadsFormat6BundleWithHeaderPadding) {
+    const ByteVec payload = make_pattern(513, 0x5A5A1234u);
+    const std::array<BundleNodeSpec, 1> nodes = {{"padded.bin", payload, 0}};
+    BundleNodesOptions opt;
+    opt.fs.version = 6;
+    opt.fs.unity_revision = "2019.4.0f1";
+    opt.fs.header_padding = true;
+    const auto built = build_fs_nodes(nodes, opt);
+    EXPECT_EQ(built.flags & 0x80u, 0u);
+    EXPECT_NE(built.flags, 0x40u);
+    ASSERT_GT(built.header_size, std::size_t{49});
+    EXPECT_EQ(built.header_size - 49, std::size_t{15});
+    for (std::size_t i = 49; i < built.header_size; ++i)
+        EXPECT_EQ(built.bytes[i], std::byte{0}) << i;
+
+    auto bundle = open_bundle_memory(built.bytes);
+    ASSERT_TRUE(bundle.has_value()) << bundle.error().message;
+    EXPECT_EQ(bundle->header.signature, "UnityFS");
+    EXPECT_EQ(bundle->header.version, 6u);
+    ASSERT_EQ(bundle->nodes.size(), 1u);
+    EXPECT_EQ(bundle->nodes[0].path, "padded.bin");
+    auto node = bundle->node(0);
+    ASSERT_TRUE(node.has_value()) << node.error().message;
+    auto data = node->read_range(0, payload.size());
+    ASSERT_TRUE(data.has_value()) << data.error().message;
+    expect_bytes_equal(view(*data), view(payload));
+}
+
+TEST(TypeTreeTest, ParsesFormat23And25ReferenceListsAndResyncsTrailingBytes) {
+    const std::array<TreeNodeSpec, 2> nodes = {{
+        {"Object", "Base", -1, 0, 0, 0, 0, 0, 0},
+        {"int", "m_Value", 4, 0, 0, 1, 0, 0, 0},
+    }};
+    for (const uint32_t format : {23u, 25u}) {
+        ByteVec blob;
+        append_modern_tree(blob, format, nodes);
+        put_le32(blob, 2);
+        for (std::size_t i = 0; i < 32; ++i)
+            blob.push_back(static_cast<std::byte>(0x40 + i));
+        io::BinaryReader reader(view(blob));
+        std::size_t budget = 1 * kMiB;
+        auto tree = unity::TypeTree::parse(reader, format, budget);
+        ASSERT_TRUE(tree.has_value()) << format << ": " << tree.error().message;
+        EXPECT_EQ(reader.remaining(), 0u);
+        ASSERT_EQ(tree->references.size(), 2u);
+        EXPECT_EQ(tree->references[0][0], std::byte{0x40});
+        EXPECT_EQ(tree->references[1][15], std::byte{0x5F});
+    }
+    {
+        ByteVec blob;
+        append_modern_tree(blob, 23, nodes);
+        blob[0] = std::byte{'t'};
+        blob[1] = std::byte{'t'};
+        blob[2] = std::byte{'h'};
+        blob[3] = std::byte{'m'};
+        put_le32(blob, 1);
+        for (std::size_t i = 0; i < 16; ++i) blob.push_back(std::byte{0x7A});
+        io::BinaryReader reader(view(blob));
+        std::size_t budget = 1 * kMiB;
+        auto tree = unity::TypeTree::parse(reader, 23, budget);
+        ASSERT_TRUE(tree.has_value()) << tree.error().message;
+        EXPECT_EQ(reader.remaining(), 0u);
+        ASSERT_EQ(tree->references.size(), 1u);
+        EXPECT_EQ(tree->references[0][0], std::byte{0x7A});
+    }
+    {
+        ByteVec blob;
+        append_modern_tree(blob, 25, nodes);
+        const std::string_view extra = "TRASH";
+        for (char c : extra) blob.push_back(static_cast<std::byte>(c));
+        io::BinaryReader reader(view(blob));
+        std::size_t budget = 1 * kMiB;
+        auto tree = unity::TypeTree::parse(reader, 25, budget);
+        ASSERT_TRUE(tree.has_value()) << tree.error().message;
+        EXPECT_EQ(tree->nodes.size(), 2u);
+        EXPECT_EQ(reader.remaining(), extra.size());
+    }
+}
+
+TEST(TypeTreeTest, SharedSubtreeSpliceReplacesStaleChildrenAndCopiesFlags) {
+    const unity::Hash128 hash = test_hash(0xB0);
+    auto parent = make_tree({
+        make_tree_node(0, "Object", "Base"),
+        make_tree_node(1, "Sub", "m_Sub", -1, 32, 0),
+        make_tree_node(2, "int", "m_Stale", 4),
+    });
+    parent.references.push_back(hash);
+    const auto shared_tree = make_tree({
+        make_tree_node(0, "Shared", "SharedRoot", -1, 0x10),
+        make_tree_node(1, "int", "m_Child", 4),
+    });
+    std::map<unity::Hash128, unity::TypeTree> shared;
+    shared.emplace(hash, shared_tree);
+    std::size_t budget = 1 * kMiB;
+    ASSERT_TRUE(parent.expand(shared, budget).has_value());
+    ASSERT_EQ(parent.nodes.size(), 3u);
+    EXPECT_EQ(parent.nodes[0].name, "Base");
+    EXPECT_EQ(parent.nodes[1].name, "m_Sub");
+    EXPECT_EQ(parent.nodes[1].flags, 0x10u);
+    EXPECT_EQ(parent.nodes[1].flags & 0x20u, 0u);
+    EXPECT_EQ(parent.nodes[1].level, 1u);
+    EXPECT_EQ(parent.nodes[2].name, "m_Child");
+    EXPECT_EQ(parent.nodes[2].level, 2u);
+    EXPECT_EQ(parent.nodes[2].index, 2);
+    for (const auto& node : parent.nodes) EXPECT_NE(node.name, "m_Stale");
+}
+
+TEST(SerializedFileSyntheticTest, ResyncsFormat23TreeRecordsWithTrailingBytes) {
+    const std::array<TreeNodeSpec, 2> nodes_a = {{
+        {"Object", "BaseA", -1, 0, 0, 0, 0, 0, 0},
+        {"int", "m_A", 4, 0, 0, 1, 0, 0, 0},
+    }};
+    const std::array<TreeNodeSpec, 2> nodes_b = {{
+        {"Object", "BaseB", -1, 0, 0, 0, 0, 0, 0},
+        {"int", "m_B", 4, 0, 0, 1, 0, 0, 0},
+    }};
+    ByteVec blob_a;
+    append_modern_tree(blob_a, 23, nodes_a);
+    blob_a[0] = std::byte{'t'};
+    blob_a[1] = std::byte{'t'};
+    blob_a[2] = std::byte{'h'};
+    blob_a[3] = std::byte{'m'};
+    for (char c : std::string_view("TRAILING")) blob_a.push_back(static_cast<std::byte>(c));
+    ByteVec blob_b;
+    append_modern_tree(blob_b, 23, nodes_b);
+    put_le32(blob_b, 1);
+    append_hash(blob_b, test_hash(0xE0));
+
+    const std::array<ModernTypeSpec, 2> types = {{
+        {1, test_hash(0xB0), blob_a},
+        {2, test_hash(0xC0), blob_b},
+    }};
+    const ByteVec bytes = build_modern_serialized(23, "6000.6.0a1", types);
+    auto parsed = unity::SerializedFile::parse(unity::ResourceFile::memory(bytes));
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    ASSERT_EQ(parsed->types.size(), 2u);
+    ASSERT_EQ(parsed->types[0].tree.nodes.size(), 2u);
+    EXPECT_EQ(parsed->types[0].tree.nodes[0].name, "BaseA");
+    ASSERT_EQ(parsed->types[1].tree.nodes.size(), 2u);
+    EXPECT_EQ(parsed->types[1].tree.nodes[0].name, "BaseB");
+    ASSERT_EQ(parsed->types[1].tree.references.size(), 1u);
+    EXPECT_EQ(parsed->types[1].tree.references[0][0], std::byte{0xE0});
+}
+
+TEST(SerializedFileSyntheticTest, ResolvesUppercaseHexSidecarTypeTrees) {
+    const std::array<TreeNodeSpec, 2> nodes = {{
+        {"Object", "SidecarBase", -1, 0, 0, 0, 0, 0, 0},
+        {"int", "m_Value", 4, 0, 0, 1, 0, 0, 0},
+    }};
+    for (const uint32_t format : {23u, 26u}) {
+        TempDir temp;
+        const unity::Hash128 hash = test_hash(0xB0);
+        const std::string sidecar_name = hex_upper(hash);
+        ASSERT_EQ(sidecar_name.size(), 32u);
+        ByteVec sidecar;
+        append_modern_tree(sidecar, format, nodes);
+        const std::array<ModernTypeSpec, 1> types = {{
+            {1, hash, std::nullopt},
+        }};
+        const ByteVec bytes =
+            build_modern_serialized(format, format == 23 ? "6000.6.0a1" : "6000.7.0b2", types);
+        const fs::path file =
+            temp.path() / ("sidecar_" + std::to_string(format) + ".assets");
+        ASSERT_FALSE(write_binary_file(file, view(bytes)).empty());
+        ASSERT_FALSE(write_binary_file(temp.path() / sidecar_name, view(sidecar)).empty());
+        auto parsed = unity::SerializedFile::open(file);
+        ASSERT_TRUE(parsed.has_value()) << format << ": " << parsed.error().message;
+        ASSERT_EQ(parsed->types.size(), 1u);
+        ASSERT_EQ(parsed->types[0].tree.nodes.size(), 2u);
+        EXPECT_EQ(parsed->types[0].tree.nodes[0].name, "SidecarBase");
+        EXPECT_EQ(parsed->types[0].tree.nodes[1].name, "m_Value");
+    }
+}
+
+TEST(SerializedFileSyntheticTest, ToleratesZeroSizedSharedSubtreeRecord) {
+    const std::array<TreeNodeSpec, 2> normal_nodes = {{
+        {"Object", "Base", -1, 0, 0, 0, 0, 0, 0},
+        {"int", "m_Value", 4, 0, 0, 1, 0, 0, 0},
+    }};
+    const std::array<TreeNodeSpec, 2> ref_nodes = {{
+        {"Object", "Base", -1, 0, 0, 0, 0, 0, 0},
+        {"Sub", "m_Sub", -1, 0, 0, 1, 0x20, 0, 0},
+    }};
+    const unity::Hash128 shared_hash = test_hash(0xD0);
+    ByteVec normal_blob;
+    append_modern_tree(normal_blob, 26, normal_nodes);
+    ByteVec ref_blob;
+    append_modern_tree(ref_blob, 26, ref_nodes, 1);
+    ASSERT_GE(ref_blob.size(), 16u);
+    std::copy(shared_hash.begin(), shared_hash.end(), ref_blob.end() - 16);
+
+    const std::array<ModernTypeSpec, 2> types = {{
+        {1, test_hash(0xB0), normal_blob},
+        {2, test_hash(0xC0), ref_blob},
+    }};
+    const std::array<ModernSharedSpec, 1> shared = {{
+        {shared_hash, std::nullopt},
+    }};
+    const ByteVec bytes = build_modern_serialized(26, "6000.7.0b2", types, shared);
+    auto parsed = unity::SerializedFile::parse(unity::ResourceFile::memory(bytes));
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    ASSERT_EQ(parsed->types.size(), 2u);
+    ASSERT_EQ(parsed->types[0].tree.nodes.size(), 2u);
+    EXPECT_EQ(parsed->types[0].tree.nodes[1].name, "m_Value");
+    EXPECT_TRUE(parsed->types[1].tree.nodes.empty());
+}
+
+TEST(AssetDatabaseSyntheticTest, StreamResolvesBareCahResourcesAndRejectsUnsafeNames) {
+    TempDir temp;
+    auto name_object = [](std::string_view name) {
+        ByteVec out;
+        put_le32(out, static_cast<uint32_t>(name.size()));
+        append_text(out, name);
+        align_to(out, 4);
+        return out;
+    };
+    SynthType texture_type;
+    texture_type.class_id = 28;
+    SynthType audio_type;
+    audio_type.class_id = 83;
+    SynthObject texture_object;
+    texture_object.path_id = 101;
+    texture_object.type_id = 0;
+    texture_object.data = name_object("StreamTexture");
+    SynthObject audio_object;
+    audio_object.path_id = 102;
+    audio_object.type_id = 1;
+    audio_object.data = name_object("StreamAudio");
+    SynthSerializedOptions opt;
+    opt.enable_type_tree = false;
+    opt.types = {texture_type, audio_type};
+    opt.objects = {texture_object, audio_object};
+    const auto built = build_serialized(opt);
+    const fs::path source = temp.path() / "resources.assets";
+    ASSERT_FALSE(write_binary_file(source, view(built.bytes)).empty());
+
+    unity::AssetDatabase db(core::MemoryBudget(64 * kMiB));
+    auto loaded = db.load(source);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    ASSERT_EQ(db.records().size(), 2u);
+    const auto& texture_record = db.records()[0];
+    const auto& audio_record = db.records()[1];
+    EXPECT_EQ(texture_record.class_id, 28);
+    EXPECT_EQ(audio_record.class_id, 83);
+
+    auto stream_info = [](std::string path) {
+        unity::StreamingInfo stream;
+        stream.path = std::move(path);
+        stream.offset = 0;
+        stream.size = 4;
+        return stream;
+    };
+    auto expect_stream = [&](uint64_t id, const ByteVec& expected) {
+        auto file = db.stream(id, stream_info("cah:/BareData"));
+        ASSERT_TRUE(file.has_value()) << file.error().message;
+        EXPECT_EQ(file->size(), 4u);
+        auto data = file->read_range(0, 4);
+        ASSERT_TRUE(data.has_value()) << data.error().message;
+        expect_bytes_equal(view(*data), view(expected));
+    };
+
+    const ByteVec res_s = to_bytes("S123");
+    const ByteVec res = to_bytes("R456");
+    const ByteVec bare = to_bytes("B789");
+    const fs::path res_s_path = temp.path() / "BareData.resS";
+    const fs::path res_path = temp.path() / "BareData.resource";
+    const fs::path bare_path = temp.path() / "BareData";
+    ASSERT_FALSE(write_binary_file(res_s_path, view(res_s)).empty());
+    ASSERT_FALSE(write_binary_file(res_path, view(res)).empty());
+    expect_stream(texture_record.asset_id, res_s);
+    expect_stream(audio_record.asset_id, res);
+
+    std::error_code ec;
+    fs::remove(res_s_path, ec);
+    ASSERT_FALSE(ec);
+    expect_stream(texture_record.asset_id, res);
+    fs::remove(res_path, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_FALSE(write_binary_file(bare_path, view(bare)).empty());
+    expect_stream(texture_record.asset_id, bare);
+    expect_stream(audio_record.asset_id, bare);
+
+    for (const char* bad : {"cah:/..", "cah:/bad:leaf"}) {
+        auto rejected = db.stream(texture_record.asset_id, stream_info(bad));
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error().code, ErrorCode::CorruptData);
+    }
+    std::string with_nul = "cah:/bad";
+    with_nul.push_back('\0');
+    with_nul += "leaf";
+    auto nul_rejected = db.stream(texture_record.asset_id, stream_info(with_nul));
+    ASSERT_FALSE(nul_rejected.has_value());
+    EXPECT_EQ(nul_rejected.error().code, ErrorCode::CorruptData);
+
+    fs::remove(bare_path, ec);
+    ASSERT_FALSE(ec);
+    const fs::path target = temp.path() / "symlink-target.bin";
+    ASSERT_FALSE(write_binary_file(target, view(res_s)).empty());
+    fs::create_symlink(target, res_s_path, ec);
+    if (!ec) {
+        auto symlink_rejected = db.stream(texture_record.asset_id, stream_info("cah:/BareData"));
+        ASSERT_FALSE(symlink_rejected.has_value());
+        EXPECT_EQ(symlink_rejected.error().code, ErrorCode::NotFound);
+    }
 }

@@ -59,6 +59,8 @@ struct DecodedMesh {
 };
 class MeshDecoder {
   public:
+    // PackedQuatVector uses one 32-bit word per quaternion.
+    static core::Result<Vec4> unpack_quaternion(const unity::PackedQuatVector &, size_t index);
     // Reflect X, reverse triangle winding and convert UVs to top-left origin.
     static core::Result<DecodedMesh> decode(const VertexData &, bool right_handed = true);
     static core::Result<DecodedMesh> decode(const unity::CoreObject &, unity::ByteView streamed = {},

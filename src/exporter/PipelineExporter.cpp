@@ -8,6 +8,7 @@
 #include "texture/MultiSliceTexture.hpp"
 #include "shader/ShaderInspector.hpp"
 #include "unity/Parse.hpp"
+#include "unity/objects/SpriteLayout.hpp"
 #include "core/OsPriority.hpp"
 #include <chrono>
 namespace assetstudio::exporter {
@@ -201,11 +202,11 @@ void sprite(AssetDatabase &db, Job &j) {
                 return a.asset_id;
         throw Error{ErrorCode::NotFound, "Sprite reference missing"};
     };
-    j.crop = s.rect;
+    j.crop = s.has_texture_rect ? s.texture_rect : s.rect;
     auto ref = s.texture;
     auto &reader = j.object->reader;
     auto tree = reader.file().tree(reader.info());
-    Bytes key;
+    Bytes key = std::as_bytes(std::span(s.render_data_key));
     if (tree && !tree->nodes.empty())
         for (auto field : take(TypeTreeSerializer::fields(*tree, reader.reader()))) {
             if (field.name == "m_RenderDataKey")
@@ -240,13 +241,24 @@ void sprite(AssetDatabase &db, Job &j) {
             }
             r.skip(v.at_least(2017, 2) ? 56 : 48);
             if (v.at_least(2020, 2)) {
-                for (auto k = r.count(13); k; k--) {
+                for (auto k = r.count(16); k; k--) {
                     r.skip(12);
-                    r.str();
+                    r.aligned();
                 }
                 r.align();
             }
-            require(!v.at_least(6000, 6, 0, 'a', 3), "Unsupported sprite instance data");
+            if (v.at_least(6000, 6, 0, 'a', 3)) {
+                r.aligned();
+                r.skip(48); // rect, border, pivot, pixelsToUnits, index format
+                skip_sprite_geometry(r, v);
+                for (auto bones = r.count(48); bones; --bones) {
+                    r.aligned();
+                    r.aligned();
+                    r.skip(40); // position, rotation, length, parent and color
+                }
+                for (auto shapes = r.count(4); shapes; --shapes)
+                    r.skip(8 * r.count(8));
+            }
         }
     }
     j.id = resolve(ref.path_id, ref.file_id);
@@ -278,19 +290,23 @@ size_t estimate(Job &j, const ExportOptions &o) {
             n = std::max(decoded + pitch.total_bytes,
                          decoded * (factor + 1) + image_bytes * 3 + extra);
         } else {
-            auto size = take(TextureDecoder::level_size(f, w, h));
+            auto size = take(TextureDecoder::storage_size(*t));
             if (t->image_data.empty())
                 j.read += size;
             auto pixels = uint64_t(w) * h * 4;
-            n = std::max(pixels + size, pixels * (j.fmt == "png" ? 3 : 2) + 3 * h + extra);
+            auto scratch = t->target_platform == 38 && !t->platform_blob.empty() ? size : 0;
+            n = std::max(pixels + size + scratch, pixels * (j.fmt == "png" ? 3 : 2) + 3 * h + extra);
         }
     } else if (auto *m = std::get_if<Mesh>(&value)) {
         if (m->vertex_buffer.empty()) {
             require(m->stream.size <= compression::default_limit, "Vertex buffer too large");
             j.read += m->stream.size;
         }
-        n = uint64_t(m->vertex_count) * (j.fmt == "obj" ? 1024 : 640) +
-            m->index_buffer.size() * (j.fmt == "obj" ? 64 : 24) + j.read * 3 + (1u << 20);
+        const auto &packed = m->compressed_mesh;
+        auto vertices = std::max(m->vertex_count, packed.vertices.num_items / 3);
+        auto indices = std::max<uint64_t>(m->index_buffer.size(), 4ull * packed.triangles.num_items);
+        n = uint64_t(vertices) * (j.fmt == "obj" ? 1024 : 640) +
+            indices * (j.fmt == "obj" ? 64 : 24) + j.read * 3 + (1u << 20);
     } else if (auto *a = std::get_if<AudioClip>(&value)) {
         if (a->audio_data.empty()) {
             require(a->stream.size <= compression::default_limit, "Audio too large");
@@ -346,7 +362,7 @@ std::vector<Output> encode(const AssetDatabase &db, const Job &j, ExportPreset p
     }
     if (auto *m = std::get_if<Mesh>(&o.value)) {
         io::ByteBuffer data;
-        if (m->vertex_buffer.empty())
+        if (m->vertex_buffer.empty() && m->stream.size)
             data = take(take(db.stream(j.id, m->stream)).read_range(0, size_t(m->stream.size)));
         auto d = take(mesh::MeshDecoder::decode(o, data, j.workspace / 3));
         if (f == "glb")

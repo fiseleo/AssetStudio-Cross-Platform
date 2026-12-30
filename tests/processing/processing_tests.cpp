@@ -2249,4 +2249,361 @@ TEST(ShaderInspectorTest, SurfacesNonfatalDecompileErrorForCorruptDxbcBlob) {
     EXPECT_FALSE(blob.contains("decompiled"));
 }
 
+TEST(TextureDecoderTest, SignedTextureFormatNumberingAndDecoding) {
+    static_assert(static_cast<int32_t>(texture::TextureFormat::ASTC_HDR_4x4) == 66);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RGBA64) == 74);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::R8_SIGNED) == 75);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RG16_SIGNED) == 76);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RGB24_SIGNED) == 77);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RGBA32_SIGNED) == 78);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::R16_SIGNED) == 79);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RG32_SIGNED) == 80);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RGB48_SIGNED) == 81);
+    static_assert(static_cast<int32_t>(texture::TextureFormat::RGBA64_SIGNED) == 82);
+    EXPECT_EQ(static_cast<int32_t>(texture::TextureFormat::ASTC_HDR_4x4), 66);
+    EXPECT_EQ(static_cast<int32_t>(texture::TextureFormat::RGBA64), 74);
+    for (int i = 0; i < 8; ++i)
+        EXPECT_EQ(static_cast<int32_t>(texture::TextureFormat::R8_SIGNED) + i, 75 + i);
+
+    const Bytes r8{0x00, 0x7F, 0x80, 0xFF};
+    auto decoded_r8 =
+        texture::TextureDecoder::decode(texture::TextureFormat::R8_SIGNED, 4, 1, byte_view(r8), false);
+    ASSERT_TRUE(decoded_r8) << decoded_r8.error().message;
+    EXPECT_EQ(pixel_at(*decoded_r8, 0, 0), (std::array<uint8_t, 4>{128, 0, 0, 255}));
+    EXPECT_EQ(pixel_at(*decoded_r8, 1, 0), (std::array<uint8_t, 4>{255, 0, 0, 255}));
+    EXPECT_EQ(pixel_at(*decoded_r8, 2, 0), (std::array<uint8_t, 4>{0, 0, 0, 255}));
+    EXPECT_EQ(pixel_at(*decoded_r8, 3, 0), (std::array<uint8_t, 4>{127, 0, 0, 255}));
+
+    const Bytes rgba32{0x00, 0x7F, 0x80, 0xFF, 0x7F, 0x80, 0x00, 0x7F,
+                       0x80, 0x00, 0x7F, 0x80};
+    auto decoded_rgba32 = texture::TextureDecoder::decode(
+        texture::TextureFormat::RGBA32_SIGNED, 3, 1, byte_view(rgba32), false);
+    ASSERT_TRUE(decoded_rgba32) << decoded_rgba32.error().message;
+    EXPECT_EQ(pixel_at(*decoded_rgba32, 0, 0), (std::array<uint8_t, 4>{128, 255, 0, 127}));
+    EXPECT_EQ(pixel_at(*decoded_rgba32, 1, 0), (std::array<uint8_t, 4>{255, 0, 128, 255}));
+    EXPECT_EQ(pixel_at(*decoded_rgba32, 2, 0), (std::array<uint8_t, 4>{0, 128, 255, 0}));
+
+    Bytes r16;
+    for (const uint16_t sample : {uint16_t{0x0000}, uint16_t{0x7FFF}, uint16_t{0x8000},
+                                  uint16_t{0xFFFF}})
+        put_le<uint16_t>(r16, sample);
+    auto decoded_r16 = texture::TextureDecoder::decode(
+        texture::TextureFormat::R16_SIGNED, 4, 1, byte_view(r16), false);
+    ASSERT_TRUE(decoded_r16) << decoded_r16.error().message;
+    const std::array<std::array<uint8_t, 4>, 4> r16_expected{{
+        {128, 0, 0, 255},
+        {255, 0, 0, 255},
+        {0, 0, 0, 255},
+        {127, 0, 0, 255},
+    }};
+    for (uint32_t x = 0; x < 4; ++x) EXPECT_EQ(pixel_at(*decoded_r16, x, 0), r16_expected[x]);
+
+    Bytes rgba64;
+    for (const uint16_t sample : {uint16_t{0x0000}, uint16_t{0x7FFF}, uint16_t{0x8000},
+                                  uint16_t{0xFFFF}, uint16_t{0xFFFF}, uint16_t{0x8000},
+                                  uint16_t{0x7FFF}, uint16_t{0x0000}})
+        put_le<uint16_t>(rgba64, sample);
+    auto decoded_rgba64 = texture::TextureDecoder::decode(
+        texture::TextureFormat::RGBA64_SIGNED, 2, 1, byte_view(rgba64), false);
+    ASSERT_TRUE(decoded_rgba64) << decoded_rgba64.error().message;
+    EXPECT_EQ(pixel_at(*decoded_rgba64, 0, 0), (std::array<uint8_t, 4>{128, 255, 0, 127}));
+    EXPECT_EQ(pixel_at(*decoded_rgba64, 1, 0), (std::array<uint8_t, 4>{127, 0, 255, 128}));
+}
+
+namespace {
+
+Bytes switch_swizzle_rgba32(const Bytes& linear, uint32_t width, uint32_t height,
+                            uint32_t exponent) {
+    const size_t row = static_cast<size_t>(width) * 4;
+    const size_t rows = height;
+    const size_t block_height = size_t{1} << exponent;
+    const size_t columns = (row + 63) / 64;
+    const size_t blocks = (rows + 8 * block_height - 1) / (8 * block_height);
+    Bytes out(columns * blocks * block_height * 512, 0);
+    for (size_t y = 0; y < rows; ++y) {
+        const size_t block = y / (8 * block_height);
+        const size_t gob = (y / 8) % block_height;
+        for (size_t x = 0; x < row; x += 16) {
+            const size_t base = ((block * columns + x / 64) * block_height + gob) * 512;
+            const size_t offset = (x & 32) * 8 + (y & 6) * 32 + (x & 16) * 2 + (y & 1) * 16;
+            const size_t count = std::min<size_t>(16, row - x);
+            std::copy_n(linear.begin() + static_cast<std::ptrdiff_t>(y * row + x), count,
+                        out.begin() + static_cast<std::ptrdiff_t>(base + offset));
+        }
+    }
+    return out;
+}
+
+Bytes make_texture2d_object_2020(const std::string& name, uint32_t width, uint32_t height,
+                                 const Bytes& platform_blob, const Bytes& pixels) {
+    Bytes out;
+    append_aligned_string(out, name);
+    append_zeros(out, 6); // v2017.3 skip5 + v2020.2 skip1
+    pad_to(out, 4);
+    put_le<int32_t>(out, static_cast<int32_t>(width));
+    put_le<int32_t>(out, static_cast<int32_t>(height));
+    put_le<uint32_t>(out, 0); // m_CompleteImageSize
+    put_le<uint32_t>(out, 0); // v2020 skip
+    put_le<int32_t>(out, 4);  // TextureFormat::RGBA32
+    put_le<int32_t>(out, 1);  // mip count
+    append_zeros(out, 4);     // v2.6, v2020, v2019.3 and v2018.2 flags
+    put_le<uint32_t>(out, 0); // v2018.2 skip
+    append_zeros(out, 8);
+    append_zeros(out, 24);
+    put_le<uint32_t>(out, 0); // v>=3 skip
+    put_le<uint32_t>(out, 0); // v>=3.5 skip
+    put_le<uint32_t>(out, static_cast<uint32_t>(platform_blob.size()));
+    out.insert(out.end(), platform_blob.begin(), platform_blob.end());
+    pad_to(out, 4);
+    put_le<uint32_t>(out, static_cast<uint32_t>(pixels.size()));
+    out.insert(out.end(), pixels.begin(), pixels.end());
+    pad_to(out, 4);
+    return out;
+}
+
+void append_packed_int(Bytes& out, uint32_t count, const Bytes& data, uint8_t bits) {
+    put_le<uint32_t>(out, count);
+    put_le<uint32_t>(out, static_cast<uint32_t>(data.size()));
+    out.insert(out.end(), data.begin(), data.end());
+    pad_to(out, 4);
+    out.push_back(bits);
+    pad_to(out, 4);
+}
+
+void append_packed_float(Bytes& out, uint32_t count, float range, float start, const Bytes& data,
+                         uint8_t bits) {
+    put_le<uint32_t>(out, count);
+    put_le<float>(out, range);
+    put_le<float>(out, start);
+    put_le<uint32_t>(out, static_cast<uint32_t>(data.size()));
+    out.insert(out.end(), data.begin(), data.end());
+    pad_to(out, 4);
+    out.push_back(bits);
+    pad_to(out, 4);
+}
+
+Bytes make_compressed_mesh_object(const std::string& name) {
+    Bytes out;
+    append_aligned_string(out, name);
+    put_le<uint32_t>(out, 0); // m_SubMeshes
+    for (int i = 0; i < 4; ++i) put_le<uint32_t>(out, 0); // m_Shapes counts
+    put_le<uint32_t>(out, 0); // m_BindPose
+    put_le<uint32_t>(out, 0); // array(4)
+    put_le<uint32_t>(out, 0); // skip(4)
+    put_le<uint32_t>(out, 0); // v>=2019 array(24)
+    put_le<uint32_t>(out, 0); // v>=2019 array(4)
+    out.push_back(1);         // m_MeshCompression != 0
+    append_zeros(out, 3);
+    pad_to(out, 4);
+    put_le<uint32_t>(out, 0); // m_IndexFormat (16-bit)
+    put_le<uint32_t>(out, 0); // m_IndexBuffer
+    pad_to(out, 4);
+    put_le<uint32_t>(out, 3); // m_VertexCount
+    put_le<uint32_t>(out, 0); // m_Channels
+    put_le<uint32_t>(out, 0); // m_VertexBuffer
+    pad_to(out, 4);
+    // m_CompressedMesh for Unity 2020.3: vertices, uv, normals, tangents,
+    // weights, normal/tangent signs, float colors, bone indices and triangles.
+    const Bytes vertex_samples{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    append_packed_float(out, 9, 255.0f, 0.0f, vertex_samples, 8);
+    append_packed_float(out, 0, 0.0f, 0.0f, {}, 0); // uv
+    append_packed_float(out, 0, 0.0f, 0.0f, {}, 0); // normals
+    append_packed_float(out, 0, 0.0f, 0.0f, {}, 0); // tangents
+    append_packed_int(out, 0, {}, 0);               // weights
+    append_packed_int(out, 0, {}, 0);               // normal signs
+    append_packed_int(out, 0, {}, 0);               // tangent signs
+    append_packed_float(out, 0, 0.0f, 0.0f, {}, 0); // float colors
+    append_packed_int(out, 0, {}, 0);               // bone indices
+    const Bytes triangle_samples{0, 1, 2};
+    append_packed_int(out, 3, triangle_samples, 8);
+    put_le<uint32_t>(out, 0); // uv_info
+    return out;
+}
+
+} // namespace
+
+TEST(TextureDecoderTest, SwitchPlatformBlobUnswizzlesRgba32Pixels) {
+    constexpr uint32_t width = 16, height = 16;
+    Bytes linear(static_cast<size_t>(width) * height * 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t i = (static_cast<size_t>(y) * width + x) * 4;
+            linear[i] = static_cast<uint8_t>(x * 13 + y * 7 + 1);
+            linear[i + 1] = static_cast<uint8_t>(x + y * 16);
+            linear[i + 2] = static_cast<uint8_t>((x * 17 + y * 3) & 0xFF);
+            linear[i + 3] = 255;
+        }
+    }
+    const Bytes platform_blob{1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0};
+    const Bytes swizzled = switch_swizzle_rgba32(linear, width, height, 0);
+    const Bytes texture_object =
+        make_texture2d_object_2020("SwitchTexture", width, height, platform_blob, swizzled);
+    const Bytes file_bytes = build_serialized("2020.3.0f1", 38, {28, texture_object});
+    auto parsed = unity::SerializedFile::parse(unity::ResourceFile::memory(byte_vec(file_bytes)));
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    auto file = std::make_shared<const unity::SerializedFile>(std::move(*parsed));
+    core::BufferPool pool(core::MemoryBudget(16u << 20));
+    auto reader = unity::ObjectReader::open(file, 0, pool);
+    ASSERT_TRUE(reader) << reader.error().message;
+    auto object = unity::parse_object(std::move(*reader));
+    ASSERT_TRUE(object) << object.error().message;
+    ASSERT_TRUE(std::holds_alternative<unity::Texture2D>(object->value));
+    const auto& texture_value = std::get<unity::Texture2D>(object->value);
+    EXPECT_EQ(texture_value.target_platform, 38);
+    EXPECT_EQ(texture_value.platform_blob, platform_blob);
+    EXPECT_EQ(texture_value.format, 4);
+    auto storage = texture::TextureDecoder::storage_size(texture_value);
+    ASSERT_TRUE(storage) << storage.error().message;
+    EXPECT_EQ(*storage, swizzled.size());
+
+    unity::AssetDatabase db(core::MemoryBudget(16u << 20));
+    auto decoded = texture::TextureDecoder::decode(texture_value, db, 1, false);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ(decoded->width, width);
+    EXPECT_EQ(decoded->height, height);
+    EXPECT_EQ(decoded->rgba, linear);
+    const Bytes linear_pixel(linear.begin() + 16, linear.begin() + 20);
+    const Bytes swizzled_pixel(swizzled.begin() + 16, swizzled.begin() + 20);
+    EXPECT_NE(swizzled_pixel, linear_pixel);
+    EXPECT_EQ(Bytes(decoded->rgba.begin() + 16, decoded->rgba.begin() + 20), linear_pixel);
+}
+
+TEST(MeshDecoderTest, DecodesCompressedMeshVerticesAndTriangles) {
+    const Bytes mesh_object = make_compressed_mesh_object("CompressedMesh");
+    auto object = make_core_object("2020.3.0f1", 43, mesh_object);
+    ASSERT_TRUE(object.has_value());
+    ASSERT_TRUE(std::holds_alternative<unity::Mesh>(object->value));
+    const auto& mesh_value = std::get<unity::Mesh>(object->value);
+    EXPECT_EQ(mesh_value.compressed_mesh.vertices.num_items, 9u);
+    EXPECT_EQ(mesh_value.compressed_mesh.triangles.num_items, 3u);
+    auto decoded = mesh::MeshDecoder::decode(*object);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    ASSERT_EQ(decoded->positions.size(), 3u);
+    EXPECT_EQ(decoded->positions[0], (mesh::Vec3{-1, 2, 3}));
+    EXPECT_EQ(decoded->positions[1], (mesh::Vec3{-4, 5, 6}));
+    EXPECT_EQ(decoded->positions[2], (mesh::Vec3{-7, 8, 9}));
+    ASSERT_EQ(decoded->primitives.size(), 1u);
+    EXPECT_EQ(decoded->primitives[0].indices, (std::vector<uint32_t>{0, 2, 1}));
+    EXPECT_EQ(decoded->name, "CompressedMesh");
+}
+
+TEST(ShaderInspectorTest, InspectsPlayerSubprogramsAndSkipsParameterBlobs) {
+    Bytes program_bytes;
+    put_le<uint32_t>(program_bytes, 202101010u);
+    put_le<uint32_t>(program_bytes, 0u);
+    append_zeros(program_bytes, 16);
+    put_le<uint32_t>(program_bytes, 0u); // keyword count
+    const std::string body = "compiled player vertex shader";
+    put_le<uint32_t>(program_bytes, static_cast<uint32_t>(body.size()));
+    program_bytes.insert(program_bytes.end(), body.begin(), body.end());
+
+    Bytes segment0;
+    put_le<uint32_t>(segment0, 2u);
+    put_le<uint32_t>(segment0, 0u); // parameter blob entry (skipped)
+    put_le<uint32_t>(segment0, 0u);
+    put_le<uint32_t>(segment0, 0u);
+    put_le<uint32_t>(segment0, 0u); // player program entry in segment 1
+    put_le<uint32_t>(segment0, static_cast<uint32_t>(program_bytes.size()));
+    put_le<uint32_t>(segment0, 1u);
+
+    auto compress_lz4 = [](const Bytes& input) {
+        auto encoded =
+            compression::compress(compression::CompressionType::LZ4, byte_view(input));
+        if (!encoded) {
+            ADD_FAILURE() << encoded.error().message;
+            return Bytes{};
+        }
+        Bytes out(encoded->size());
+        for (size_t i = 0; i < out.size(); ++i)
+            out[i] = std::to_integer<uint8_t>((*encoded)[i]);
+        return out;
+    };
+    const Bytes compressed0 = compress_lz4(segment0);
+    const Bytes compressed1 = compress_lz4(program_bytes);
+    ASSERT_FALSE(compressed0.empty());
+    ASSERT_FALSE(compressed1.empty());
+    Bytes blob = compressed0;
+    blob.insert(blob.end(), compressed1.begin(), compressed1.end());
+
+    unity::Shader shader;
+    shader.name = "PlayerShader";
+    shader.segmented = true;
+    shader.platforms = {1};
+    shader.offsets = {{0u, static_cast<uint32_t>(compressed0.size())}};
+    shader.compressed_lengths = {
+        {static_cast<uint32_t>(compressed0.size()), static_cast<uint32_t>(compressed1.size())}};
+    shader.decompressed_lengths = {
+        {static_cast<uint32_t>(segment0.size()), static_cast<uint32_t>(program_bytes.size())}};
+    shader.compressed_blob = byte_view(blob);
+    unity::ShaderPass pass;
+    pass.name = "Pass0";
+    unity::SerializedProgram program;
+    program.stage = "progVertex";
+    program.player_sub_programs = {{{1u, 9, 0}}};
+    program.parameter_blob_indices = {{0u}};
+    pass.programs.push_back(std::move(program));
+    shader.passes.push_back(std::move(pass));
+
+    auto info = shader::ShaderInspector::inspect(shader);
+    ASSERT_TRUE(info) << info.error().message;
+    ASSERT_EQ(info->at("passes").size(), 1u);
+    const auto& pass_json = info->at("passes").at(0);
+    ASSERT_EQ(pass_json.at("programs").size(), 1u);
+    const auto& player = pass_json.at("programs").at(0);
+    EXPECT_EQ(player.at("stage"), "progVertex");
+    EXPECT_EQ(player.at("player"), true);
+    EXPECT_EQ(player.at("blob_index"), 1);
+    EXPECT_EQ(player.at("gpu_type"), 9);
+    EXPECT_EQ(player.at("hardware_tier"), 0);
+    ASSERT_EQ(info->at("subprograms").size(), 1u);
+    const auto& subprogram = info->at("subprograms").at(0);
+    EXPECT_EQ(subprogram.at("index"), 1);
+    EXPECT_EQ(subprogram.at("platform_index"), 0);
+    EXPECT_EQ(subprogram.at("platform"), 1);
+    EXPECT_EQ(subprogram.at("segment"), 1);
+    EXPECT_EQ(subprogram.at("format"), "text");
+    EXPECT_EQ(subprogram.at("text"), body);
+}
+
+TEST(AudioDecoderTest, ExtractsPcm8Fsb5SampleAsUnsignedWav) {
+    Bytes fsb;
+    fsb.insert(fsb.end(), {'F', 'S', 'B', '5'});
+    put_le<uint32_t>(fsb, 1); // version
+    put_le<uint32_t>(fsb, 1); // sample count
+    put_le<uint32_t>(fsb, 8); // header table size
+    put_le<uint32_t>(fsb, 0); // name table size
+    put_le<uint32_t>(fsb, 4); // data size
+    put_le<uint32_t>(fsb, 1); // codec PCM8
+    append_zeros(fsb, 32);    // version 1 padding
+    const uint64_t word =
+        (uint64_t{4} << 34) | (uint64_t{8} << 1); // 4 frames, 44100 Hz, mono
+    put_le<uint64_t>(fsb, word);
+    const std::array<uint8_t, 4> signed_samples{0x00, 0x7F, 0x80, 0xFF};
+    fsb.insert(fsb.end(), signed_samples.begin(), signed_samples.end());
+
+    auto parsed = audio::AudioDecoder::parse_fsb5(byte_view(fsb));
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    ASSERT_EQ(parsed->size(), 1u);
+    const auto& sample = (*parsed)[0];
+    EXPECT_EQ(sample.codec, audio::Codec::PCM8);
+    EXPECT_EQ(sample.channels, 1u);
+    EXPECT_EQ(sample.frequency, 44100u);
+    EXPECT_EQ(sample.frames, 4u);
+    ASSERT_EQ(sample.data.size(), 4u);
+    EXPECT_EQ(std::memcmp(sample.data.data(), signed_samples.data(), 4), 0);
+
+    auto wav = audio::AudioDecoder::extract(sample);
+    ASSERT_TRUE(wav) << wav.error().message;
+    ASSERT_EQ(wav->size(), 48u);
+    const auto* p = wav->data();
+    EXPECT_EQ(std::memcmp(p, "RIFF", 4), 0);
+    EXPECT_EQ(io::read_le<uint16_t>(p + 20), 1u);
+    EXPECT_EQ(io::read_le<uint16_t>(p + 22), 1u);
+    EXPECT_EQ(io::read_le<uint32_t>(p + 24), 44100u);
+    EXPECT_EQ(io::read_le<uint16_t>(p + 34), 8u);
+    EXPECT_EQ(io::read_le<uint32_t>(p + 40), 4u);
+    const Bytes expected{0x80, 0xFF, 0x00, 0x7F};
+    EXPECT_EQ(Bytes(p + 44, p + 48), expected);
+}
+
 } // namespace
