@@ -63,7 +63,7 @@ VoidResult DirectoryCache::ensure(const fs::path &p) {
         require(!p.empty() && p.native().find(fs::path::value_type{}) == p.native().npos,
                 "Invalid directory");
         fs::path current;
-        for (auto &part : p) {
+        for (const auto &part : p) {
             current /= part;
             require(!fs::is_symlink(fs::symlink_status(current)), "Refusing symlink in output path");
             if (!fs::exists(current))

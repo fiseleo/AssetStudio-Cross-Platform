@@ -25,7 +25,7 @@ struct Descriptor {
 };
 int directory(const fs::path &path) {
     Descriptor parent{open(path.is_absolute() ? "/" : ".", O_DIRECTORY | O_CLOEXEC | O_RDONLY)};
-    for (auto &part : path.relative_path()) {
+    for (const auto &part : path.relative_path()) {
         require(parent.fd >= 0, "Cannot open output directory", ErrorCode::IoError);
         int next = openat(parent.fd, part.c_str(), O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_RDONLY);
         close(parent.fd);
