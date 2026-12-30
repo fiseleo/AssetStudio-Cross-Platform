@@ -6,6 +6,7 @@
 namespace assetstudio::core {
 class CancellationToken;
 struct BudgetState;
+std::size_t detect_system_total_ram() noexcept;
 std::size_t detect_system_available_ram() noexcept;
 
 class MemoryReservation {

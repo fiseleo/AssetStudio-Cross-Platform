@@ -3,17 +3,55 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdint>
 #include <limits>
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #else
 #include <unistd.h>
 #endif
 
 namespace assetstudio::core {
+std::size_t detect_system_total_ram() noexcept {
+#ifdef _WIN32
+    constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status))
+        return static_cast<std::size_t>(std::min<unsigned long long>(status.ullTotalPhys, maximum));
+#elif defined(__APPLE__)
+    constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+    int mib[] = {CTL_HW, HW_MEMSIZE};
+    std::uint64_t mem = 0;
+    std::size_t length = sizeof(mem);
+    if (sysctl(mib, 2, &mem, &length, nullptr, 0) == 0)
+        return static_cast<std::size_t>(std::min<std::uint64_t>(mem, maximum));
+#else
+    auto bytes = [](unsigned long long count, unsigned long long unit) {
+        constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+        return count > maximum / unit ? maximum : static_cast<std::size_t>(count * unit);
+    };
+    if (auto* file = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof line, file))
+            if (std::sscanf(line, "MemTotal: %llu", &kb) == 1) break;
+        std::fclose(file);
+        if (kb) return bytes(kb, 1024);
+    }
+#ifdef _SC_PHYS_PAGES
+    const auto pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && size > 0)
+        return bytes(static_cast<unsigned long long>(pages), static_cast<unsigned long long>(size));
+#endif
+#endif
+    return 0;
+}
+
 std::size_t detect_system_available_ram() noexcept {
     unsigned long long bytes = 0;
 #ifdef _WIN32

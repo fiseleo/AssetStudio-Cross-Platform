@@ -244,6 +244,34 @@ fs::path write_serialized_file(const TempDir& dir, const std::string& name,
     return path;
 }
 
+void write_chunked_text_assets(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    ASSERT_FALSE(ec);
+    ASSERT_TRUE(fs::is_directory(dir)) << dir;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::string payload = "payload-" + std::to_string(i);
+        const Bytes script(payload.begin(), payload.end());
+        const Bytes bytes = build_serialized(
+            "2019.4.0f1", 5,
+            {{1, 49, make_text_asset_object("shared_name", script)}});
+        write_file(dir / ("bundle_" + std::to_string(i) + ".assets"), bytes);
+    }
+}
+
+void expect_deduplicated_text_assets(const fs::path& output_dir) {
+    const fs::path text_dir = output_dir / "TextAsset";
+    const std::array<std::string, 4> names = {
+        "shared_name.txt", "shared_name_1.txt", "shared_name_2.txt", "shared_name_3.txt"};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const fs::path path = text_dir / names[i];
+        ASSERT_TRUE(fs::is_regular_file(path)) << path;
+        const Bytes content = read_file(path);
+        const std::string actual(content.begin(), content.end());
+        EXPECT_EQ(actual, "payload-" + std::to_string(i)) << path;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PNG validation
 // ---------------------------------------------------------------------------
@@ -741,3 +769,59 @@ TEST(PipelineExporterTest, PresetsExportValidPngFiles) {
     }
 }
 
+TEST(PipelineExporterTest, ExportDirectoryChunksAndDeduplicatesSameNameTextAssets) {
+    TempDir temp;
+    ASSERT_FALSE(temp.path.empty());
+    const fs::path input_dir = temp.path / "input";
+    write_chunked_text_assets(input_dir);
+
+    struct ChunkCase {
+        const char* name;
+        size_t max_files_per_chunk;
+        size_t max_index_bytes_per_chunk;
+    };
+    const std::array<ChunkCase, 2> cases = {{
+        {"by_file_count", 1, 128u << 20},
+        {"by_index_bytes", 100, 1},
+    }};
+    for (const auto& test_case : cases) {
+        exp::ExportOptions options;
+        options.output_dir = temp.path / test_case.name;
+        options.format = "raw";
+        options.threads = 1;
+        options.io_threads = 1;
+        options.memory_limit_bytes = 32u << 20;
+        exp::ChunkedExportOptions chunk_opts;
+        chunk_opts.max_files_per_chunk = test_case.max_files_per_chunk;
+        chunk_opts.max_index_bytes_per_chunk = test_case.max_index_bytes_per_chunk;
+        chunk_opts.index_limit_bytes = 16u << 20;
+        auto report = exp::PipelineExporter::export_directory(input_dir, options, chunk_opts);
+        ASSERT_TRUE(report) << test_case.name << ": " << report.error().message;
+        EXPECT_EQ(report->exported, 4u) << test_case.name;
+        EXPECT_EQ(report->failed, 0u) << test_case.name;
+        EXPECT_EQ(report->skipped, 0u) << test_case.name;
+        EXPECT_TRUE(report->errors.empty()) << test_case.name;
+        expect_deduplicated_text_assets(options.output_dir);
+    }
+}
+
+TEST(PipelineExporterTest, ExportDirectoryPropagatesTinyIndexLimit) {
+    TempDir temp;
+    ASSERT_FALSE(temp.path.empty());
+    const fs::path input_dir = temp.path / "input";
+    write_chunked_text_assets(input_dir);
+
+    exp::ExportOptions options;
+    options.output_dir = temp.path / "out";
+    options.format = "raw";
+    options.threads = 1;
+    options.io_threads = 1;
+    options.memory_limit_bytes = 32u << 20;
+    exp::ChunkedExportOptions chunk_opts;
+    chunk_opts.max_files_per_chunk = 4;
+    chunk_opts.max_index_bytes_per_chunk = 1;
+    chunk_opts.index_limit_bytes = 1;
+    auto report = exp::PipelineExporter::export_directory(input_dir, options, chunk_opts);
+    ASSERT_FALSE(report.has_value());
+    EXPECT_EQ(report.error().code, ErrorCode::LimitExceeded);
+}

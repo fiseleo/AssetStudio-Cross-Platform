@@ -19,10 +19,19 @@ struct ExportControl {
     const core::CancellationToken *cancel = nullptr;
     core::ProgressCallback progress;
 };
+struct ChunkedExportOptions {
+    size_t max_files_per_chunk = 256;
+    size_t max_index_bytes_per_chunk = 128u << 20;
+    size_t index_limit_bytes = unity::AssetDatabase::default_index_limit();
+    std::filesystem::path catalog_path;
+};
 class PipelineExporter {
   public:
     static core::Result<ExportReport> run(unity::AssetDatabase &, const ExportOptions &,
                                            const ExportControl & = {});
+    static core::Result<ExportReport>
+    export_directory(const std::filesystem::path &dir, const ExportOptions &opts,
+                     const ChunkedExportOptions &chunk_opts = {}, const ExportControl &control = {});
     static core::Result<texture::DecodedImage> preview(unity::AssetDatabase &, const unity::AssetRecord &);
 };
 } // namespace assetstudio::exporter

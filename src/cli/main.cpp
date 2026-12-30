@@ -9,6 +9,7 @@
 #include "unity/assets/AssetDatabase.hpp"
 #include <charconv>
 #include <iostream>
+#include <optional>
 
 namespace {
 using namespace assetstudio;
@@ -22,12 +23,13 @@ constexpr auto usage = R"(AssetStudio Native
   assetstudio benchmark <path> [--output <dir>]
   Export and benchmark options
       [--export-preset fast|balanced|small] [--threads N] [--io-threads N]
-      [--memory-limit SIZE] [--low-priority] [--json]
+      [--memory-limit SIZE] [--index-limit SIZE] [--low-priority] [--json]
   assetstudio inspect <path> [--json]
   assetstudio list <path> [--type <class name or ID>] [--filter <name regex>]
                    [--container <substring>] [--container-regex <regex>]
                    [--path-id <id>] [--limit N] [--offset N] [--json]
-                   [--catalog <catalog.json>]
+                   [--catalog <catalog.json>] [--index-limit SIZE]
+  Use --index-limit 0 for an unlimited index.
 )";
 template <class T> T number(std::string_view s) {
     T value{};
@@ -107,6 +109,9 @@ size_t memory_size(std::string_view value) {
         throw std::invalid_argument("Invalid memory limit");
     return n << shift;
 }
+size_t index_limit_size(std::string_view value) {
+    return value == "0" ? 0 : memory_size(value);
+}
 using Clock = std::chrono::steady_clock;
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -133,7 +138,7 @@ struct TempOutput {
 };
 int export_command(const std::filesystem::path &path, exporter::ExportOptions opts,
                    const AssetQuery &query, bool benchmark, bool json,
-                   const std::filesystem::path &catalog = {}) {
+                   const std::filesystem::path &catalog, std::optional<size_t> index_limit) {
     namespace fs = std::filesystem;
     if (opts.low_priority)
         core::set_process_low_priority();
@@ -161,34 +166,43 @@ int export_command(const std::filesystem::path &path, exporter::ExportOptions op
         metrics["scan_ms"] = elapsed(start);
         metrics["files"] = files;
     }
-    auto load = Clock::now();
-    AssetDatabase db(core::MemoryBudget(opts.memory_limit_bytes));
-    auto loaded = db.load(path);
-    if (!loaded)
-        return error(loaded.error());
-    if (!catalog.empty()) {
-        auto attached = db.attach_addressables_catalog(catalog);
-        if (!attached)
-            return error(attached.error());
-    }
-    metrics["load_ms"] = elapsed(load);
-    if (benchmark) {
-        auto list = Clock::now();
-        auto page = db.query(query);
-        if (!page)
-            return error(page.error());
-        metrics["list_ms"] = elapsed(list);
-        metrics["assets"] = page->size();
-        if (opts.output_dir.empty()) {
-            auto dir = fs::temp_directory_path() /
-                       ("assetstudio-benchmark-" + std::to_string(std::random_device{}()));
-            if (!fs::create_directory(dir))
-                throw std::runtime_error("Cannot create benchmark directory");
-            temporary.path = dir;
-            opts.output_dir = dir;
+    const auto limit = index_limit.value_or(AssetDatabase::default_index_limit());
+    core::Result<exporter::ExportReport> report;
+    if (!benchmark && fs::is_directory(path)) {
+        exporter::ChunkedExportOptions chunk_opts;
+        chunk_opts.index_limit_bytes = limit;
+        chunk_opts.catalog_path = catalog;
+        report = exporter::PipelineExporter::export_directory(path, opts, chunk_opts);
+    } else {
+        auto load = Clock::now();
+        AssetDatabase db(core::MemoryBudget(opts.memory_limit_bytes), limit);
+        auto loaded = db.load(path);
+        if (!loaded)
+            return error(loaded.error());
+        if (!catalog.empty()) {
+            auto attached = db.attach_addressables_catalog(catalog);
+            if (!attached)
+                return error(attached.error());
         }
+        metrics["load_ms"] = elapsed(load);
+        if (benchmark) {
+            auto list = Clock::now();
+            auto page = db.query(query);
+            if (!page)
+                return error(page.error());
+            metrics["list_ms"] = elapsed(list);
+            metrics["assets"] = page->size();
+            if (opts.output_dir.empty()) {
+                auto dir = fs::temp_directory_path() /
+                           ("assetstudio-benchmark-" + std::to_string(std::random_device{}()));
+                if (!fs::create_directory(dir))
+                    throw std::runtime_error("Cannot create benchmark directory");
+                temporary.path = dir;
+                opts.output_dir = dir;
+            }
+        }
+        report = exporter::PipelineExporter::run(db, opts);
     }
-    auto report = exporter::PipelineExporter::run(db, opts);
     if (!report)
         return error(report.error());
     Json output = *report;
@@ -246,6 +260,7 @@ int main(int argc, char **argv) try {
     }
     std::filesystem::path path = argv[2];
     std::filesystem::path catalog_path;
+    std::optional<size_t> index_limit;
     bool json = false;
     AssetQuery query;
     for (int i = 3; i < argc; ++i) {
@@ -273,6 +288,8 @@ int main(int argc, char **argv) try {
             opts.output_dir = value;
         else if (exporting && option == "--format")
             opts.format = value;
+        else if (option == "--index-limit")
+            index_limit = index_limit_size(value);
         else if (exporting && option == "--memory-limit")
             opts.memory_limit_bytes = memory_size(value);
         else if (exporting && (option == "--threads" || option == "--io-threads")) {
@@ -310,7 +327,7 @@ int main(int argc, char **argv) try {
             throw std::invalid_argument("Unknown option " + std::string(option));
     }
     if (exporting)
-        return export_command(path, opts, query, command == "benchmark", json, catalog_path);
+        return export_command(path, opts, query, command == "benchmark", json, catalog_path, index_limit);
     AssetDatabase database;
     bool first = true;
     auto emit = [&](const Json &j) {
@@ -336,6 +353,8 @@ int main(int argc, char **argv) try {
         if (!result)
             return error(result.error());
     } else {
+        if (index_limit)
+            database.set_index_limit(*index_limit);
         auto result = database.load(path);
         if (!result)
             return error(result.error());

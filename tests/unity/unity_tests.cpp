@@ -2094,6 +2094,17 @@ TEST(TypeTreeTest, LookupNavigatesObjectsAndArrays) {
 
 namespace {
 
+ByteVec make_synthetic_text_asset(std::string_view name, std::string_view script) {
+    ByteVec data;
+    put_le32(data, static_cast<uint32_t>(name.size()));
+    append_text(data, name);
+    align_to(data, 4);
+    put_le32(data, static_cast<uint32_t>(script.size()));
+    append_text(data, script);
+    align_to(data, 4);
+    return data;
+}
+
 const fs::path& assetbundle_2019_path() {
     static const fs::path path =
         testdata_root() / "AssetBundles" / "2019.4.0f1" / "assetbundle";
@@ -2108,6 +2119,96 @@ const fs::path& assetbundle_2019_path() {
     } while (0)
 
 } // namespace
+
+TEST(AssetDatabaseSyntheticTest, DefaultIndexLimitIsClampedToSafeRange) {
+    const auto limit = static_cast<uint64_t>(unity::AssetDatabase::default_index_limit());
+    EXPECT_GE(limit, uint64_t{2} << 30);
+    EXPECT_LE(limit, uint64_t{16} << 30);
+
+    unity::AssetDatabase db;
+    EXPECT_EQ(static_cast<uint64_t>(db.index_limit()), limit);
+}
+
+TEST(AssetDatabaseSyntheticTest, IndexLimitEnforcedAndPreservedAcrossClear) {
+    SynthType type;
+    type.class_id = 49;
+    SynthObject first;
+    first.path_id = 11;
+    first.type_id = 0;
+    first.data = make_synthetic_text_asset("First", "first payload");
+    SynthObject second;
+    second.path_id = 12;
+    second.type_id = 0;
+    second.data = make_synthetic_text_asset("Second", "second payload");
+    SynthSerializedOptions opt;
+    opt.enable_type_tree = false;
+    opt.types = {type};
+    opt.objects = {first, second};
+    const auto built = build_serialized(opt);
+
+    TempDir temp;
+    ASSERT_TRUE(fs::is_directory(temp.path()));
+    const auto input_dir = temp.path() / "input";
+    std::error_code ec;
+    fs::create_directories(input_dir, ec);
+    ASSERT_FALSE(ec);
+    const auto file = input_dir / "synthetic.assets";
+    ASSERT_FALSE(write_binary_file(file, view(built.bytes)).empty());
+
+    constexpr std::size_t small_limit = 128;
+    constexpr std::size_t sufficient_limit = std::size_t{1} << 20;
+    {
+        unity::AssetDatabase db;
+        db.set_index_limit(small_limit);
+        EXPECT_EQ(db.index_limit(), small_limit);
+
+        auto single = db.load(file);
+        ASSERT_FALSE(single.has_value());
+        EXPECT_EQ(single.error().code, ErrorCode::LimitExceeded);
+        EXPECT_TRUE(db.records().empty());
+        EXPECT_EQ(db.index_bytes(), 0u);
+
+        auto directory = db.load(input_dir);
+        ASSERT_FALSE(directory.has_value());
+        EXPECT_EQ(directory.error().code, ErrorCode::LimitExceeded);
+        EXPECT_TRUE(db.records().empty());
+        EXPECT_EQ(db.index_bytes(), 0u);
+        EXPECT_EQ(db.index_limit(), small_limit);
+    }
+    {
+        unity::AssetDatabase db;
+        db.set_index_limit(sufficient_limit);
+        auto loaded = db.load(file);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+        ASSERT_EQ(db.records().size(), 2u);
+        EXPECT_EQ(db.records()[0].name, "First");
+        EXPECT_EQ(db.records()[1].name, "Second");
+        EXPECT_GT(db.index_bytes(), 0u);
+        EXPECT_LE(db.index_bytes(), sufficient_limit);
+        EXPECT_EQ(db.index_limit(), sufficient_limit);
+
+        db.clear();
+        EXPECT_TRUE(db.records().empty());
+        EXPECT_EQ(db.index_bytes(), 0u);
+        EXPECT_EQ(db.index_limit(), sufficient_limit);
+    }
+    {
+        unity::AssetDatabase db;
+        db.set_index_limit(0);
+        auto loaded = db.load(input_dir);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+        ASSERT_EQ(db.records().size(), 2u);
+        EXPECT_EQ(db.records()[0].name, "First");
+        EXPECT_EQ(db.records()[1].name, "Second");
+        EXPECT_GT(db.index_bytes(), 0u);
+        EXPECT_EQ(db.index_limit(), 0u);
+
+        db.clear();
+        EXPECT_TRUE(db.records().empty());
+        EXPECT_EQ(db.index_bytes(), 0u);
+        EXPECT_EQ(db.index_limit(), 0u);
+    }
+}
 
 TEST(AssetDatabaseRealTest, LoadsRecordsAndOpensObjects) {
     REQUIRE_ASSETBUNDLE_2019();

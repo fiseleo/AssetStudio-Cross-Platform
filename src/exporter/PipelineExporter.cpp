@@ -426,13 +426,18 @@ Result<DecodedImage> PipelineExporter::preview(AssetDatabase &db, const AssetRec
     });
 }
 
-Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOptions &o,
-                                           const ExportControl &control) {
+namespace {
+void validate_options(const ExportOptions &o) {
+    require(!o.output_dir.empty() && o.threads <= 256 && o.io_threads && o.io_threads <= 256 &&
+                o.memory_limit_bytes,
+            "Invalid exporter options", ErrorCode::InvalidArgument);
+}
+template <bool shared_budget = false>
+Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
+                                    const ExportControl &control, DirectoryCache &dirs,
+                                    ConflictTracker &conflicts, MemoryBudget &budget) {
     return checked([&] {
         auto start = Clock::now();
-        require(!o.output_dir.empty() && o.threads <= 256 && o.io_threads && o.io_threads <= 256 &&
-                    o.memory_limit_bytes,
-                "Invalid exporter options", ErrorCode::InvalidArgument);
         AssetQuery query;
         query.type = o.type_filter;
         query.container = o.container_filter;
@@ -444,13 +449,10 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         std::ranges::sort(tasks, {}, [](auto *a) {
             return std::tie(a->source_file, a->internal_file, a->file_offset, a->asset_id);
         });
-        DirectoryCache dirs;
-        ConflictTracker conflicts;
         Stats stats;
         take(dirs.ensure(o.output_dir));
         const auto cache_hits_before = db.cache_stats().hits.load();
         const auto cache_misses_before = db.cache_stats().misses.load();
-        MemoryBudget budget(o.memory_limit_bytes);
         size_t workers =
             o.threads ? o.threads : std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
         ThreadPool io_pool(o.io_threads, 2 * o.io_threads);
@@ -499,6 +501,19 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
             });
         };
         ThreadPool cpu(workers, workers * 2);
+        // A shared database cache can hold reservations until the chunk is destroyed.
+        // Once both pools are idle, waiting for those bytes would deadlock.
+        auto reserve = [&](size_t bytes) {
+            if constexpr (!shared_budget)
+                return budget.acquire(bytes);
+            auto reservation = budget.try_acquire(bytes);
+            if (!reservation && bytes <= budget.max_bytes()) {
+                cpu.drain();
+                io_pool.drain();
+                reservation = budget.try_acquire(bytes);
+            }
+            return reservation;
+        };
         std::shared_ptr<const SerializedFile> pin;
         size_t scheduled = 0;
         for (auto *a : tasks) {
@@ -543,25 +558,25 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
                 else if (a->class_id == 49 && fmt == "txt")
                     pass.raw = text_asset(*pin, raw);
                 else if (a->class_id == 329 && fmt != "json") {
-                    auto scratch = take(budget.acquire(std::min<size_t>(1u << 20, a->serialized_size)));
+                    auto scratch = take(reserve(std::min<size_t>(1u << 20, a->serialized_size)));
                     pass.raw = video(db, job.id, *pin, raw);
                 } else if (fmt == "dds" || fmt == "fsb") {
-                    auto scratch = take(budget.acquire(std::min<size_t>(chunk, a->serialized_size)));
+                    auto scratch = take(reserve(std::min<size_t>(chunk, a->serialized_size)));
                     pass = media(db, *a, *pin, raw);
                 } else {
-                    job.input = take(budget.acquire(a->serialized_size));
+                    job.input = take(reserve(a->serialized_size));
                     job.object = take(db.object(job.id));
                     if (a->class_id == 213 && fmt != "json")
                         sprite(db, job);
                 }
                 if (pass.raw) {
                     job.read = pass.raw->size();
-                    job.charge = take(budget.acquire(size_t(std::min<uint64_t>(chunk, job.read)) +
-                                                     pass.bytes.size() + 256));
+                    job.charge = take(reserve(size_t(std::min<uint64_t>(chunk, job.read)) +
+                                              pass.bytes.size() + 256));
                     write(std::move(job), std::vector<Output>{std::move(pass)});
                     return;
                 }
-                job.charge = take(budget.acquire(estimate(job, o) - job.input.size()));
+                job.charge = take(reserve(estimate(job, o) - job.input.size()));
                 cpu.submit([&, job = std::move(job)]() mutable {
                     auto asset = job.asset;
                     auto encoded = checked([&] {
@@ -597,6 +612,88 @@ Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOption
         stats.report.block_cache_misses =
             db.cache_stats().misses.load() - cache_misses_before;
         return std::move(stats.report);
+    });
+}
+void merge_report(ExportReport &total, ExportReport report) {
+    total.exported += report.exported;
+    total.skipped += report.skipped;
+    total.failed += report.failed;
+    total.bytes_read += report.bytes_read;
+    total.bytes_written += report.bytes_written;
+    total.pass_through_count += report.pass_through_count;
+    total.block_cache_hits += report.block_cache_hits;
+    total.block_cache_misses += report.block_cache_misses;
+    total.peak_budget_bytes = std::max(total.peak_budget_bytes, report.peak_budget_bytes);
+    for (auto &message : report.errors) {
+        if (total.errors.size() >= 1024)
+            break;
+        total.errors.push_back(std::move(message));
+    }
+}
+} // namespace
+
+Result<ExportReport> PipelineExporter::run(AssetDatabase &db, const ExportOptions &o,
+                                           const ExportControl &control) {
+    return checked([&] {
+        validate_options(o);
+        DirectoryCache dirs;
+        ConflictTracker conflicts;
+        MemoryBudget budget(o.memory_limit_bytes);
+        return take(run_with_state(db, o, control, dirs, conflicts, budget));
+    });
+}
+
+Result<ExportReport> PipelineExporter::export_directory(const fs::path &dir, const ExportOptions &opts,
+                                                        const ChunkedExportOptions &chunk_opts,
+                                                        const ExportControl &control) {
+    return checked([&] {
+        const auto start = Clock::now();
+        validate_options(opts);
+        require(fs::is_directory(dir), "Expected an input directory", ErrorCode::InvalidArgument);
+        DirectoryCache dirs;
+        ConflictTracker conflicts;
+        MemoryBudget budget(opts.memory_limit_bytes);
+        take(dirs.ensure(opts.output_dir));
+        std::shared_ptr<const AddressablesCatalog> catalog;
+        if (!chunk_opts.catalog_path.empty())
+            catalog = std::make_shared<AddressablesCatalog>(
+                take(AddressablesCatalog::load(chunk_opts.catalog_path)));
+        auto files = take(AssetDatabase::collect_files(dir, control.cancel));
+        const auto max_files = chunk_opts.max_files_per_chunk ? chunk_opts.max_files_per_chunk : 256;
+        const auto limit = chunk_opts.index_limit_bytes;
+        auto threshold = chunk_opts.max_index_bytes_per_chunk;
+        if (limit && (!threshold || threshold > limit))
+            threshold = std::max<size_t>(1, limit / 2);
+        const auto requested = chunk_opts.max_index_bytes_per_chunk;
+        const size_t step_limit = requested && requested <= (1u << 20) ? 1 : 16;
+
+        ExportReport total;
+        size_t pos = 0;
+        while (pos < files.size()) {
+            AssetDatabase db(budget, limit);
+            if (catalog)
+                db.attach_addressables_catalog(catalog);
+            size_t loaded = 0;
+            while (pos < files.size() && loaded < max_files &&
+                   (!threshold || db.index_bytes() < threshold)) {
+                const auto step = std::min({max_files - loaded, files.size() - pos, step_limit});
+                size_t consumed = 0;
+                auto result = db.load_files(std::span(files).subspan(pos, step), control.cancel,
+                                            &consumed);
+                pos += consumed;
+                loaded += consumed;
+                if (!result) {
+                    // Retry the uncommitted file only if flushing can make progress.
+                    if (result.error().code == ErrorCode::LimitExceeded && !db.records().empty())
+                        break;
+                    throw result.error();
+                }
+            }
+            if (!db.records().empty())
+                merge_report(total, take(run_with_state<true>(db, opts, control, dirs, conflicts, budget)));
+        }
+        total.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        return total;
     });
 }
 } // namespace assetstudio::exporter

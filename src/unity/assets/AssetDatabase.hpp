@@ -3,6 +3,7 @@
 #include "core/ThreadPool.hpp"
 #include <list>
 #include <mutex>
+#include <span>
 #include "unity/addressables/AddressablesCatalog.hpp"
 
 namespace assetstudio::unity {
@@ -49,9 +50,23 @@ class AssetDatabase {
     std::list<std::pair<uint64_t, Object>> cache_;
     size_t cached_bytes_ = 0, index_bytes_ = 0, imported_ = 0;
 
+    std::size_t index_limit_ = default_index_limit();
+
   public:
-    explicit AssetDatabase(core::MemoryBudget budget = core::MemoryBudget::global())
-        : budget_(budget), pool_(budget, 2) {}
+    static std::size_t default_index_limit() noexcept;
+    explicit AssetDatabase(core::MemoryBudget budget = core::MemoryBudget::global(),
+                           std::size_t index_limit = default_index_limit())
+        : budget_(budget), pool_(budget, 2), index_limit_(index_limit) {}
+    void set_index_limit(std::size_t bytes) noexcept { index_limit_ = bytes; } // Zero is unlimited.
+    std::size_t index_limit() const noexcept { return index_limit_; }
+    std::size_t index_bytes() const noexcept { return index_bytes_; }
+    void clear();
+    static core::Result<std::vector<std::filesystem::path>>
+    collect_files(const std::filesystem::path &dir, const core::CancellationToken *cancel = nullptr);
+    // On failure, consumed counts the committed prefix, including warning skips.
+    core::VoidResult load_files(std::span<const std::filesystem::path> files,
+                                const core::CancellationToken *cancel = nullptr,
+                                std::size_t *consumed = nullptr);
     core::VoidResult load(const std::filesystem::path &, const core::CancellationToken *cancel = nullptr);
     // Only parse headers and metadata. Emit each report before opening more files.
     using Inspector = std::function<void(const nlohmann::json &)>;
@@ -59,6 +74,10 @@ class AssetDatabase {
                              const core::CancellationToken *cancel = nullptr);
     const BlockCacheStats &cache_stats() const { return *archives_->stats; }
     core::VoidResult attach_addressables_catalog(const std::filesystem::path &);
+    void attach_addressables_catalog(std::shared_ptr<const AddressablesCatalog> catalog) {
+        catalog_ = std::move(catalog);
+    }
+    std::shared_ptr<const AddressablesCatalog> catalog() const { return catalog_; }
     const AddressablesCatalog::Location *address(const AssetRecord &) const;
     const auto &records() const { return records_; }
     core::Result<std::vector<const AssetRecord *>>
@@ -70,6 +89,9 @@ class AssetDatabase {
     core::VoidResult load_index(const std::filesystem::path &);
 
   private:
+    template <class Enumerate>
+    void process_files(bool directory_mode, Enumerate enumerate, const Inspector &output,
+                       const core::CancellationToken *cancel, std::size_t *consumed);
     core::VoidResult scan(const std::filesystem::path &, Inspector, const core::CancellationToken *);
 };
 } // namespace assetstudio::unity

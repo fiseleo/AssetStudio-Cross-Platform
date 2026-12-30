@@ -5,6 +5,7 @@
 #include <charconv>
 #include <fstream>
 #include <deque>
+#include <limits>
 #ifdef _WIN32
 #include <regex>
 #else
@@ -16,15 +17,17 @@ using namespace detail;
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 namespace {
-constexpr size_t index_limit = 256 << 20;
 void checkpoint(const CancellationToken *token) {
     require(!token || !token->is_cancelled(), "Cancelled", ErrorCode::Cancelled);
 }
 bool resource(std::string_view path) {
     return path.ends_with(".resS") || path.ends_with(".resource");
 }
-void charge(size_t &used, size_t n) {
-    require(n <= index_limit - used, "Index allocation limit", ErrorCode::LimitExceeded);
+void charge(size_t &used, size_t n, size_t limit) {
+    require(n <= std::numeric_limits<size_t>::max() - used, "Index allocation limit",
+            ErrorCode::LimitExceeded);
+    if (limit)
+        require(used <= limit && n <= limit - used, "Index allocation limit", ErrorCode::LimitExceeded);
     used += n;
 }
 struct Batch {
@@ -34,15 +37,17 @@ struct Batch {
     size_t bytes = 0;
 };
 void index_file(Batch &batch, std::shared_ptr<SerializedFile> file, const std::string &source,
-                const std::string &internal, BufferPool &pool, const CancellationToken *cancel) {
+                const std::string &internal, BufferPool &pool, const CancellationToken *cancel,
+                size_t limit) {
     auto first = batch.records.size();
     std::map<int64_t, size_t> ids;
     auto &records = batch.records;
+    records.reserve(records.size() + file->objects.size());
     for (auto &info : file->objects) {
         checkpoint(cancel);
         auto name = object_name(*file, info).value_or("");
-        charge(batch.bytes, 2 * sizeof(AssetRecord) + name.size() + source.size() + internal.size() +
-                                file->unity_version.size() + 128);
+        charge(batch.bytes, sizeof(AssetRecord) + name.size() + source.size() + internal.size() +
+                                file->unity_version.size(), limit);
         ids.emplace(info.path_id, records.size());
         records.push_back({0,
                            info.path_id,
@@ -77,13 +82,14 @@ void index_file(Batch &batch, std::shared_ptr<SerializedFile> file, const std::s
             };
             auto assign = [&](AssetRecord *target) {
                 if (target && target->container.empty()) {
-                    charge(batch.bytes, path.size());
+                    charge(batch.bytes, path.size(), limit);
                     target->container = path;
                 }
             };
             auto target = find(info.asset);
             if (target) {
-                charge(batch.bytes, path.size());
+                if (path.size() > target->container.size())
+                    charge(batch.bytes, path.size() - target->container.size(), limit);
                 target->container = path;
             }
             for (int32_t k = 0; k < info.preload_size; ++k) {
@@ -92,7 +98,7 @@ void index_file(Batch &batch, std::shared_ptr<SerializedFile> file, const std::s
                 auto ptr = bundle.preload[size_t(info.preload_index) + size_t(k)];
                 assign(find(ptr));
                 if (target && !ptr.file_id && ptr.path_id != target->path_id) {
-                    charge(batch.bytes, 16);
+                    charge(batch.bytes, sizeof(int64_t), limit);
                     target->dependencies.push_back(ptr.path_id);
                 }
             }
@@ -152,7 +158,8 @@ bool is_bundle(const ResourceFile &file) {
     return s.starts_with("UnityFS") || s.starts_with("UnityWeb") || s.starts_with("UnityRaw");
 }
 Batch process(const fs::path &path, bool inspect, std::shared_ptr<io::TieredFileReader> files,
-              MemoryBudget budget, BufferPool &pool, const CancellationToken *cancel) {
+              MemoryBudget budget, BufferPool &pool, const CancellationToken *cancel,
+              size_t limit) {
     checkpoint(cancel);
     Batch result;
     auto source = path.string();
@@ -198,7 +205,7 @@ Batch process(const fs::path &path, bool inspect, std::shared_ptr<io::TieredFile
                 result.report["serialized_files"].push_back(summary(*file, internal));
             else if (!file->objects.empty()) {
                 result.routes.emplace(result.records.size(), route);
-                index_file(result, file, source, internal, pool, cancel);
+                index_file(result, file, source, internal, pool, cancel, limit);
             }
         }
     };
@@ -246,7 +253,60 @@ class Pattern {
 #endif
     }
 };
+template <class Callback>
+void scan_directory(const fs::path &dir, Callback callback, const CancellationToken *cancel) {
+    take(io::DirectoryScanner{}.scan(
+        dir,
+        [&](const io::DirEntry &entry) {
+            if (!entry.is_regular)
+                return;
+            auto ext = entry.path.extension().string();
+            if (resource(ext) || ext == ".md" || ext == ".manifest" ||
+                (ext.starts_with(".split") && ext != ".split0"))
+                return;
+            callback(entry.path);
+        },
+        cancel));
+}
 } // namespace
+size_t AssetDatabase::default_index_limit() noexcept {
+    uint64_t total = core::detect_system_total_ram();
+    if (!total)
+        total = core::detect_system_available_ram();
+    const auto limit = std::clamp(total / 2, uint64_t{2} << 30, uint64_t{16} << 30);
+    return static_cast<size_t>(std::min<uint64_t>(limit, std::numeric_limits<size_t>::max()));
+}
+void AssetDatabase::clear() {
+    {
+        std::lock_guard lock(cache_mutex_);
+        cache_.clear();
+        cached_bytes_ = 0;
+        records_.clear();
+        routes_.clear();
+        index_bytes_ = imported_ = 0;
+    }
+    {
+        std::lock_guard lock(source_mutex_);
+        last_file_.reset();
+        last_first_ = 0;
+    }
+    {
+        std::lock_guard lock(archives_->mutex);
+        archives_->readers.clear();
+        archives_->source.clear();
+        archives_->route.clear();
+    }
+}
+Result<std::vector<fs::path>> AssetDatabase::collect_files(const fs::path &dir,
+                                                          const CancellationToken *cancel) {
+    return checked([&] {
+        std::vector<fs::path> files;
+        scan_directory(dir, [&](const fs::path &path) { files.push_back(path); }, cancel);
+        std::ranges::sort(files);
+        checkpoint(cancel);
+        return files;
+    });
+}
 VoidResult AssetDatabase::load(const fs::path &path, const CancellationToken *cancel) {
     return scan(path, {}, cancel);
 }
@@ -257,58 +317,72 @@ VoidResult AssetDatabase::inspect(const fs::path &path, const Inspector &output,
 VoidResult AssetDatabase::scan(const fs::path &path, Inspector output, const CancellationToken *cancel) {
     return checked([&] {
         checkpoint(cancel);
-        bool directory = fs::is_directory(path);
-        ThreadPool workers(directory ? 2 : 1, 2);
-        std::deque<std::pair<fs::path, std::future<Result<Batch>>>> pending;
-        auto consume = [&] {
-            auto [name, job] = std::move(pending.front());
-            pending.pop_front();
-            auto batch = job.get();
-            if (!batch) {
-                if (!directory || batch.error().code == ErrorCode::Cancelled)
-                    throw batch.error();
-                logging::warn("{}: {}", name.string(), batch.error().message);
-                return;
-            }
-            checkpoint(cancel);
-            if (output)
-                output(batch->report);
-            else {
-                charge(index_bytes_, batch->bytes);
-                for (auto &[first, route] : batch->routes)
-                    routes_.emplace(records_.size() + 1 + first, std::move(route));
-                for (auto &record : batch->records) {
-                    record.asset_id = records_.size() + 1;
-                    records_.push_back(std::move(record));
-                }
-            }
+        const bool directory = fs::is_directory(path);
+        auto enumerate = [&](auto queue) {
+            if (directory)
+                scan_directory(path, queue, cancel);
+            else
+                queue(path);
         };
-        auto queue = [&](fs::path p) {
-            checkpoint(cancel);
-            pending.emplace_back(p, workers.submit([this, p, inspect = bool(output), cancel] {
-                return checked([&] { return process(p, inspect, files_, budget_, pool_, cancel); });
-            }));
-            if (pending.size() >= 2)
-                consume();
-        };
-        if (directory) {
-            take(io::DirectoryScanner{}.scan(
-                path,
-                [&](const io::DirEntry &entry) {
-                    if (!entry.is_regular)
-                        return;
-                    auto ext = entry.path.extension().string();
-                    if (resource(ext) || ext == ".md" || ext == ".manifest" ||
-                        (ext.starts_with(".split") && ext != ".split0"))
-                        return;
-                    queue(entry.path);
-                },
-                cancel));
-        } else
-            queue(path);
-        while (!pending.empty())
-            consume();
+        process_files(directory, enumerate, output, cancel, nullptr);
     });
+}
+VoidResult AssetDatabase::load_files(std::span<const fs::path> files, const CancellationToken *cancel,
+                                     size_t *consumed) {
+    if (consumed)
+        *consumed = 0;
+    return checked([&] {
+        checkpoint(cancel);
+        auto enumerate = [&](auto queue) {
+            for (const auto &part : files)
+                queue(part);
+        };
+        process_files(true, enumerate, {}, cancel, consumed);
+    });
+}
+template <class Enumerate>
+void AssetDatabase::process_files(bool directory_mode, Enumerate enumerate, const Inspector &output,
+                                  const CancellationToken *cancel, size_t *consumed) {
+    ThreadPool workers(directory_mode ? 2 : 1, 2);
+    std::deque<std::pair<fs::path, std::future<Result<Batch>>>> pending;
+    auto consume = [&] {
+        auto [name, job] = std::move(pending.front());
+        pending.pop_front();
+        auto batch = job.get();
+        checkpoint(cancel);
+        if (!batch) {
+            if (!directory_mode || batch.error().code == ErrorCode::Cancelled ||
+                batch.error().code == ErrorCode::LimitExceeded)
+                throw batch.error();
+            logging::warn("{}: {}", name.string(), batch.error().message);
+        } else if (output)
+            output(batch->report);
+        else {
+            auto used = index_bytes_;
+            charge(used, batch->bytes, index_limit_);
+            records_.reserve(records_.size() + batch->records.size());
+            for (auto &[first, route] : batch->routes)
+                routes_.emplace(records_.size() + 1 + first, std::move(route));
+            for (auto &record : batch->records) {
+                record.asset_id = records_.size() + 1;
+                records_.push_back(std::move(record));
+            }
+            index_bytes_ = used;
+        }
+        if (consumed)
+            ++*consumed;
+    };
+    auto queue = [&](fs::path p) {
+        checkpoint(cancel);
+        pending.emplace_back(p, workers.submit([this, p, inspect = bool(output), cancel] {
+            return checked([&] { return process(p, inspect, files_, budget_, pool_, cancel, index_limit_); });
+        }));
+        if (pending.size() >= 2)
+            consume();
+    };
+    enumerate(queue);
+    while (!pending.empty())
+        consume();
 }
 Result<std::vector<const AssetRecord *>> AssetDatabase::query(const AssetQuery &q,
                                                               const CancellationToken *cancel) const {
@@ -503,7 +577,8 @@ VoidResult AssetDatabase::save_index(const fs::path &path) const {
 }
 VoidResult AssetDatabase::load_index(const fs::path &path) {
     return checked([&] {
-        auto bytes = take(files_->read_all(path, index_limit));
+        auto bytes = take(files_->read_all(
+            path, index_limit_ ? index_limit_ : std::numeric_limits<size_t>::max()));
         std::vector<AssetRecord> records;
         size_t used = 0, elements = 0;
         auto root = Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json &value) {
@@ -538,7 +613,10 @@ VoidResult AssetDatabase::load_index(const fs::path &path) {
                 auto a = value.get<AssetRecord>();
                 range(a.file_offset, a.serialized_size, UINT64_MAX);
                 require(a.asset_id == records.size() + 1, "Invalid asset ID");
-                charge(used, 2 * sizeof(AssetRecord) + value.dump().size() + 8 * a.dependencies.size());
+                charge(used, sizeof(AssetRecord) + a.class_name.size() + a.name.size() +
+                                 a.container.size() + a.source_file.size() + a.internal_file.size() +
+                                 a.unity_version.size() + a.dependencies.size() * sizeof(int64_t),
+                       index_limit_);
                 records.push_back(std::move(a));
                 return false;
             }
@@ -546,17 +624,7 @@ VoidResult AssetDatabase::load_index(const fs::path &path) {
             return true;
         });
         require(root.is_array() && root.empty(), "Invalid index");
-        {
-            std::lock_guard lock(cache_mutex_);
-            cache_.clear();
-            cached_bytes_ = 0;
-        }
-        routes_.clear();
-        {
-            std::lock_guard lock(source_mutex_);
-            last_file_.reset();
-            last_first_ = 0;
-        }
+        clear();
         records_ = std::move(records);
         index_bytes_ = used;
         imported_ = records_.size();
