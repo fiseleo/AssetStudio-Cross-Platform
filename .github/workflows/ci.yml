@@ -72,11 +72,11 @@ jobs:
         with:
           arch: x64
 
-      - name: Install macOS dependencies (ccache, MoltenVK)
+      - name: Install macOS dependencies (ccache, MoltenVK, spdlog)
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          brew install ninja ccache molten-vk
+          brew install ninja ccache molten-vk spdlog
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           echo "macOS runner architecture: $(uname -m)"
           icd="$(brew --prefix molten-vk)/share/vulkan/icd.d/MoltenVK_icd.json"
@@ -96,6 +96,15 @@ jobs:
           key: ${{ runner.os }}-ccache-${{ hashFiles('CMakeLists.txt', 'cmake/**/*', 'src/**/*', 'vcpkg.json') }}
           restore-keys: |
             ${{ runner.os }}-ccache-
+
+      - name: Cache vcpkg binary cache (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: Windows-vcpkg-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            Windows-vcpkg-
 
       - name: Configure Linux Debug ASan/UBSan (Qt6 + Vulkan)
         if: runner.os == 'Linux'
@@ -146,9 +155,14 @@ jobs:
       - name: Configure Windows Release (MSVC/Ninja)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
         run: |
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
           cmake -S . -B build-release -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `
             -DASSETSTUDIO_ENABLE_SANITIZERS=OFF `
             -DASSETSTUDIO_ENABLE_GUI=AUTO `
             -DASSETSTUDIO_ENABLE_VULKAN=AUTO `
@@ -173,6 +187,7 @@ jobs:
         run: |
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
             -DASSETSTUDIO_ENABLE_SANITIZERS=OFF \
             -DASSETSTUDIO_ENABLE_GUI=AUTO \
             -DASSETSTUDIO_ENABLE_VULKAN=ON \

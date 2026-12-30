@@ -2100,15 +2100,17 @@ const fs::path& assetbundle_2019_path() {
     return path;
 }
 
-void require_assetbundle_2019() {
-    if (!path_exists(assetbundle_2019_path()))
-        GTEST_SKIP() << "Missing testdata file " << assetbundle_2019_path();
-}
+#define REQUIRE_ASSETBUNDLE_2019()                                           \
+    do {                                                                     \
+        if (!path_exists(assetbundle_2019_path()))                           \
+            GTEST_SKIP() << "Missing testdata file "                         \
+                         << assetbundle_2019_path();                         \
+    } while (0)
 
 } // namespace
 
 TEST(AssetDatabaseRealTest, LoadsRecordsAndOpensObjects) {
-    require_assetbundle_2019();
+    REQUIRE_ASSETBUNDLE_2019();
     unity::AssetDatabase db;
     auto loaded = db.load(assetbundle_2019_path());
     ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
@@ -2180,7 +2182,7 @@ TEST(AssetDatabaseRealTest, LoadsRecordsAndOpensObjects) {
 }
 
 TEST(AssetDatabaseRealTest, QuerySupportsPaginationAndFilters) {
-    require_assetbundle_2019();
+    REQUIRE_ASSETBUNDLE_2019();
     unity::AssetDatabase db;
     ASSERT_TRUE(db.load(assetbundle_2019_path()).has_value());
     const auto& records = db.records();
@@ -2308,7 +2310,7 @@ TEST(AssetDatabaseRealTest, QuerySupportsPaginationAndFilters) {
 }
 
 TEST(AssetDatabaseRealTest, SupportsCancellation) {
-    require_assetbundle_2019();
+    REQUIRE_ASSETBUNDLE_2019();
     core::CancellationToken token;
     EXPECT_TRUE(token.cancel());
     EXPECT_TRUE(token.is_cancelled());
@@ -2329,7 +2331,7 @@ TEST(AssetDatabaseRealTest, SupportsCancellation) {
 }
 
 TEST(AssetDatabaseRealTest, SavesAndLoadsJsonIndexRoundTrip) {
-    require_assetbundle_2019();
+    REQUIRE_ASSETBUNDLE_2019();
     TempDir temp;
     ASSERT_TRUE(fs::is_directory(temp.path()));
     const auto index_path = temp.path() / "index.json";
