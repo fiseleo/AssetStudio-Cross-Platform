@@ -1,0 +1,346 @@
+name: Release
+
+"on":
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+  CCACHE_COMPRESS: "true"
+  CCACHE_NOHASHDIR: "true"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release version (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          version="${tag#v}"
+          echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Release tag=${tag}, version=${version}"
+
+      - name: Resolve release version (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:INPUT_TAG
+          } else {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          $version = $tag -replace '^v', ''
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Release tag=$tag, version=$version"
+
+      - name: Install Linux dependencies (Qt6, Vulkan/lavapipe, shader tools)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache pkg-config ca-certificates xvfb dpkg-dev \
+            qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            liburing-dev libvkd3d-dev libspirv-cross-c-shared-dev
+          icd="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
+          if [ -n "$icd" ]; then
+            echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+            echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          fi
+          echo "QT_QPA_PLATFORM=offscreen" >> "$GITHUB_ENV"
+
+      - name: Install Windows dependencies (Ninja, ccache)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ninja ccache -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Qt 6 (Windows)
+        if: runner.os == 'Windows'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: Set up MSVC developer environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install macOS dependencies (Ninja, ccache, MoltenVK, spdlog, Qt6)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install ninja ccache molten-vk spdlog qt
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix qt)/bin" >> "$GITHUB_PATH"
+          echo "macOS runner architecture: $(uname -m)"
+          icd="$(brew --prefix molten-vk)/share/vulkan/icd.d/MoltenVK_icd.json"
+          if [ -f "$icd" ]; then
+            echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+            echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          fi
+          echo "QT_QPA_PLATFORM=offscreen" >> "$GITHUB_ENV"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-release-ccache-${{ hashFiles('CMakeLists.txt', 'cmake/**/*', 'src/**/*', 'vcpkg.json') }}
+          restore-keys: |
+            ${{ runner.os }}-release-ccache-
+            ${{ runner.os }}-ccache-
+
+      - name: Cache vcpkg binary cache (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: Windows-vcpkg-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            Windows-vcpkg-
+
+      - name: Configure, build, and test Linux Release (CLI + Qt6 GUI)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASSETSTUDIO_ENABLE_SANITIZERS=OFF \
+            -DASSETSTUDIO_ENABLE_GUI=ON \
+            -DASSETSTUDIO_ENABLE_VULKAN=ON \
+            -DASSETSTUDIO_ENABLE_IO_URING=AUTO \
+            -DASSETSTUDIO_BUILD_TESTS=ON \
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF \
+            -DASSETSTUDIO_NATIVE=OFF
+          cmake --build build-release --parallel
+          ctest --test-dir build-release --output-on-failure --no-tests=ignore
+          test -x build-release/assetstudio
+          test -x build-release/assetstudio-gui
+
+      - name: Package Linux Release (.deb + .tar.gz)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist
+          bash packaging/linux/build-deb.sh \
+            --method dpkg \
+            --build-dir build-release \
+            --version "$RELEASE_VERSION" \
+            --output dist
+          stage="build-release/stage-tar/AssetStudio-Native-${RELEASE_VERSION}-linux-x86_64"
+          rm -rf build-release/stage-tar
+          mkdir -p "${stage}/docs"
+          cp -a build-release/install/. "${stage}/"
+          cp -f LICENSE "${stage}/LICENSE"
+          cp -f docs/USER_GUIDE.md docs/THIRD_PARTY_LICENSES.md "${stage}/docs/"
+          tar -C build-release/stage-tar -czf "dist/AssetStudio-Native-${RELEASE_VERSION}-linux-x86_64.tar.gz" \
+            "AssetStudio-Native-${RELEASE_VERSION}-linux-x86_64"
+          ls -lh dist/
+
+      - name: Configure, build, and test Windows Release (CLI + Qt6 GUI)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\.vcpkg-cache
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          $env:PATH = "$env:Qt6_DIR\bin;$env:PATH"
+          cmake -S . -B build-release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static-md `
+            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
+            -DASSETSTUDIO_ENABLE_SANITIZERS=OFF `
+            -DASSETSTUDIO_ENABLE_GUI=ON `
+            -DASSETSTUDIO_ENABLE_VULKAN=ON `
+            -DASSETSTUDIO_ENABLE_IO_URING=OFF `
+            -DASSETSTUDIO_BUILD_TESTS=ON `
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF `
+            -DASSETSTUDIO_NATIVE=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-release --output-on-failure --no-tests=ignore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows Release (.zip with Qt6 runtime)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:Qt6_DIR\bin;$env:PATH"
+          pwsh -File packaging/windows/package.ps1 `
+            -BuildDir build-release `
+            -Version $env:RELEASE_VERSION `
+            -Arch x64 `
+            -QtBinDir "$env:Qt6_DIR\bin" `
+            -OutputDir dist `
+            -SkipConfigure `
+            -SkipBuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem -Path dist | Format-Table Name, Length
+
+      - name: Configure, build, and test macOS Release (CLI + Qt6 GUI + MoltenVK)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix);$(brew --prefix qt)" \
+            -DASSETSTUDIO_ENABLE_SANITIZERS=OFF \
+            -DASSETSTUDIO_ENABLE_GUI=ON \
+            -DASSETSTUDIO_ENABLE_VULKAN=ON \
+            -DASSETSTUDIO_ENABLE_IO_URING=OFF \
+            -DASSETSTUDIO_BUILD_TESTS=ON \
+            -DASSETSTUDIO_BUILD_BENCHMARKS=OFF \
+            -DASSETSTUDIO_NATIVE=OFF
+          cmake --build build-release --parallel
+          ctest --test-dir build-release --output-on-failure --no-tests=ignore
+          test -x build-release/assetstudio
+          test -x build-release/assetstudio-gui
+
+      - name: Package macOS Release (.dmg + CLI .tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p dist
+          ok=0
+          for attempt in 1 2 3; do
+            if QT_BIN_DIR="$(brew --prefix qt)/bin" \
+               MOLTENVK_DIR="$(brew --prefix molten-vk)" \
+               bash packaging/macos/package-dmg.sh \
+                 --build-dir build-release \
+                 --version "$RELEASE_VERSION" \
+                 --output dist; then
+              ok=1
+              break
+            fi
+            echo "package-dmg.sh attempt ${attempt} failed; retrying in 5s..." >&2
+            sleep 5
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::package-dmg.sh failed after 3 attempts" >&2
+            exit 1
+          fi
+          stage="build-release/stage-cli/AssetStudio-Native-${RELEASE_VERSION}-macos-arm64-cli"
+          rm -rf build-release/stage-cli
+          mkdir -p "${stage}/docs"
+          cp -a build-release/install/. "${stage}/"
+          cp -f LICENSE "${stage}/LICENSE"
+          cp -f docs/USER_GUIDE.md docs/THIRD_PARTY_LICENSES.md "${stage}/docs/"
+          tar -C build-release/stage-cli -czf "dist/AssetStudio-Native-${RELEASE_VERSION}-macos-arm64-cli.tar.gz" \
+            "AssetStudio-Native-${RELEASE_VERSION}-macos-arm64-cli"
+          ls -lh dist/
+
+      - name: Upload release distribution artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+            echo "Updating existing release ${tag}"
+            gh release upload "$tag" -R "$REPO" release-assets/* --clobber
+          else
+            args=(--repo "$REPO" --target "$TARGET_SHA" --title "AssetStudio Native ${tag}" --generate-notes)
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            echo "Creating release ${tag}"
+            gh release create "$tag" release-assets/* "${args[@]}"
+          fi
