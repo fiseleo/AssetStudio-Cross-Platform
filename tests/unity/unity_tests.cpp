@@ -3134,3 +3134,42 @@ TEST(AssetDatabaseSyntheticTest, StreamResolvesBareCahResourcesAndRejectsUnsafeN
         EXPECT_EQ(symlink_rejected.error().code, ErrorCode::NotFound);
     }
 }
+
+TEST(AssetDatabaseSyntheticTest, LoadFilesReportsMonotonicProgress) {
+    SynthType type;
+    type.class_id = 49;
+    SynthObject obj;
+    obj.path_id = 1;
+    obj.type_id = 0;
+    obj.data = make_synthetic_text_asset("Item", "payload");
+    SynthSerializedOptions opt;
+    opt.enable_type_tree = false;
+    opt.types = {type};
+    opt.objects = {obj};
+    const auto built = build_serialized(opt);
+
+    TempDir temp;
+    ASSERT_TRUE(fs::is_directory(temp.path()));
+    std::vector<fs::path> files;
+    for (int i = 0; i < 4; ++i) {
+        const auto file = temp.path() / ("part_" + std::to_string(i) + ".assets");
+        ASSERT_FALSE(write_binary_file(file, view(built.bytes)).empty());
+        files.push_back(file);
+    }
+
+    std::vector<std::pair<std::size_t, std::size_t>> events;
+    unity::AssetDatabase db;
+    auto loaded = db.load_files(
+        files, nullptr, nullptr,
+        [&](std::size_t completed, std::size_t total, std::string_view current) {
+            EXPECT_FALSE(current.empty());
+            events.emplace_back(completed, total);
+        });
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(db.records().size(), files.size());
+    ASSERT_EQ(events.size(), files.size());
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        EXPECT_EQ(events[i].first, i + 1);
+        EXPECT_EQ(events[i].second, files.size());
+    }
+}

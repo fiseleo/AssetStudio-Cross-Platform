@@ -28,6 +28,7 @@
 #include <QTableView>
 #include <QTimer>
 #include <QToolBar>
+#include <chrono>
 #include <set>
 
 namespace assetstudio::gui {
@@ -473,16 +474,45 @@ void MainWindow::open(const QStringList &paths) {
     auto loaded = std::make_shared<Loaded>();
     message(qtext(l_, "status.loading_file", {{"path", paths.first().toStdString()}}));
     loading_ = run(l_.text("status.loading"), [paths, loaded, l = l_](auto &token, auto &report) {
+        std::vector<std::filesystem::path> all_files;
         for (qsizetype i = 0; i < paths.size(); ++i) {
-            auto path = paths[i].toStdString();
-            report(double(i) / double(paths.size() + 1), l.text("status.loading_file", {{"path", path}}));
-            auto result = loaded->db->load(native_path(paths[i]), &token);
-            if (!result)
-                throw std::runtime_error(l.text("error.load_failed", {{"path", path}, {"error", result.error().message}}));
+            auto path_str = paths[i].toStdString();
+            report(0.0, l.text("status.loading_file", {{"path", path_str}}));
+            auto native = native_path(paths[i]);
+            std::error_code ec;
+            if (std::filesystem::is_directory(native, ec)) {
+                auto collected = unity::AssetDatabase::collect_files(native, &token);
+                if (!collected)
+                    throw std::runtime_error(l.text("error.load_failed", {{"path", path_str}, {"error", collected.error().message}}));
+                all_files.reserve(all_files.size() + collected->size());
+                for (const auto &entry : *collected)
+                    all_files.push_back(entry);
+            } else {
+                all_files.push_back(std::move(native));
+            }
         }
-        report(double(paths.size()) / double(paths.size() + 1), l.text("panel.scene_hierarchy"));
+        if (!all_files.empty()) {
+            std::size_t last_reported = 0;
+            auto last_time = std::chrono::steady_clock::now();
+            auto progress_cb = [&](std::size_t done, std::size_t total, std::string_view current) {
+                if (total == 0)
+                    return;
+                const auto now = std::chrono::steady_clock::now();
+                if (done != 1 && done != total && (done - last_reported) < 16 &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - last_time).count() < 50)
+                    return;
+                last_reported = done;
+                last_time = now;
+                report(0.95 * double(done) / double(total),
+                       "(" + std::to_string(done) + "/" + std::to_string(total) + ") " + std::string(current));
+            };
+            auto result = loaded->db->load_files(all_files, &token, nullptr, progress_cb);
+            if (!result)
+                throw std::runtime_error(l.text("error.load_failed", {{"path", paths.first().toStdString()}, {"error", result.error().message}}));
+        }
+        report(0.97, l.text("panel.scene_hierarchy"));
         loaded->scene = SceneHierarchyBuilder::build(*loaded->db, &token);
-        for (auto &r : loaded->db->records())
+        for (const auto &r : loaded->db->records())
             loaded->types.insert(r.class_name);
     }, [this, loaded](const JobInfo &job) {
         if (loading_ != job.id || job.status != JobStatus::Completed)

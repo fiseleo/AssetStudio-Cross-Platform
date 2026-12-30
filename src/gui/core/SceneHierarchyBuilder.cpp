@@ -1,4 +1,5 @@
 #include "SceneHierarchyBuilder.hpp"
+#include "core/Logging.hpp"
 #include "unity/Parse.hpp"
 
 namespace assetstudio::gui {
@@ -56,19 +57,31 @@ SceneHierarchy SceneHierarchyBuilder::build(unity::AssetDatabase &db, const core
         if (r.class_id == 1)
             objects.emplace(key(r, r.path_id), add(r));
 
-    for (auto &r : db.records()) {
-        if (cancel && cancel->is_cancelled())
-            return {};
-        if (r.class_id != 4 && r.class_id != 224)
-            continue;
-        Links links;
-        if (auto obj = db.object(r.asset_id))
-            links = unity::detail::checked([&] { return read_links((*obj)->reader); }).value_or(Links{});
-        auto owner = objects.find(key(r, links.owner));
-        size_t index = owner != objects.end() && links.owner ? owner->second : add(r);
-        transforms.emplace(key(r, r.path_id), index);
-        if (links.father)
-            parents.emplace_back(index, key(r, links.father));
+    constexpr std::size_t max_hierarchy_transforms = 25000;
+    std::size_t transform_count = 0;
+    for (const auto &r : db.records())
+        if (r.class_id == 4 || r.class_id == 224)
+            ++transform_count;
+
+    if (transform_count > max_hierarchy_transforms) {
+        core::logging::info(
+            "SceneHierarchyBuilder: skipping Transform link resolution for {} transforms (> {}) to keep large-directory load fast",
+            transform_count, max_hierarchy_transforms);
+    } else {
+        for (const auto &r : db.records()) {
+            if (cancel && cancel->is_cancelled())
+                return {};
+            if (r.class_id != 4 && r.class_id != 224)
+                continue;
+            Links links;
+            if (auto obj = db.object(r.asset_id))
+                links = unity::detail::checked([&] { return read_links((*obj)->reader); }).value_or(Links{});
+            auto owner = objects.find(key(r, links.owner));
+            size_t index = owner != objects.end() && links.owner ? owner->second : add(r);
+            transforms.emplace(key(r, r.path_id), index);
+            if (links.father)
+                parents.emplace_back(index, key(r, links.father));
+        }
     }
     for (auto &[index, father] : parents)
         if (auto it = transforms.find(father); it != transforms.end())

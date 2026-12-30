@@ -2,10 +2,13 @@
 #include "unity/Parse.hpp"
 #include "core/Logging.hpp"
 #include "io/DirectoryScanner.hpp"
+#include <algorithm>
 #include <charconv>
-#include <fstream>
 #include <deque>
+#include <fstream>
 #include <limits>
+#include <thread>
+#include <unordered_map>
 #ifdef _WIN32
 #include <regex>
 #else
@@ -40,9 +43,11 @@ void index_file(Batch &batch, std::shared_ptr<SerializedFile> file, const std::s
                 const std::string &internal, BufferPool &pool, const CancellationToken *cancel,
                 size_t limit) {
     auto first = batch.records.size();
-    std::map<int64_t, size_t> ids;
+    std::unordered_map<int64_t, size_t> ids;
+    ids.reserve(file->objects.size());
     auto &records = batch.records;
-    records.reserve(records.size() + file->objects.size());
+    if (const auto needed = records.size() + file->objects.size(); needed > records.capacity())
+        records.reserve(std::max(needed, records.capacity() + records.capacity() / 2 + 64));
     for (auto &info : file->objects) {
         checkpoint(cancel);
         auto name = object_name(*file, info).value_or("");
@@ -307,14 +312,16 @@ Result<std::vector<fs::path>> AssetDatabase::collect_files(const fs::path &dir,
         return files;
     });
 }
-VoidResult AssetDatabase::load(const fs::path &path, const CancellationToken *cancel) {
-    return scan(path, {}, cancel);
+VoidResult AssetDatabase::load(const fs::path &path, const CancellationToken *cancel,
+                               LoadProgress progress) {
+    return scan(path, {}, cancel, progress);
 }
 VoidResult AssetDatabase::inspect(const fs::path &path, const Inspector &output,
                                   const CancellationToken *cancel) {
     return scan(path, output, cancel);
 }
-VoidResult AssetDatabase::scan(const fs::path &path, Inspector output, const CancellationToken *cancel) {
+VoidResult AssetDatabase::scan(const fs::path &path, Inspector output, const CancellationToken *cancel,
+                               const LoadProgress &progress) {
     return checked([&] {
         checkpoint(cancel);
         const bool directory = fs::is_directory(path);
@@ -324,11 +331,11 @@ VoidResult AssetDatabase::scan(const fs::path &path, Inspector output, const Can
             else
                 queue(path);
         };
-        process_files(directory, enumerate, output, cancel, nullptr);
+        process_files(directory, enumerate, output, cancel, nullptr, directory ? 0 : 1, progress);
     });
 }
 VoidResult AssetDatabase::load_files(std::span<const fs::path> files, const CancellationToken *cancel,
-                                     size_t *consumed) {
+                                     size_t *consumed, LoadProgress progress) {
     if (consumed)
         *consumed = 0;
     return checked([&] {
@@ -337,14 +344,19 @@ VoidResult AssetDatabase::load_files(std::span<const fs::path> files, const Canc
             for (const auto &part : files)
                 queue(part);
         };
-        process_files(true, enumerate, {}, cancel, consumed);
+        process_files(true, enumerate, {}, cancel, consumed, files.size(), progress);
     });
 }
 template <class Enumerate>
 void AssetDatabase::process_files(bool directory_mode, Enumerate enumerate, const Inspector &output,
-                                  const CancellationToken *cancel, size_t *consumed) {
-    ThreadPool workers(directory_mode ? 2 : 1, 2);
+                                  const CancellationToken *cancel, size_t *consumed,
+                                  size_t total_hint, const LoadProgress &progress) {
+    const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+    const std::size_t worker_count = directory_mode ? std::clamp<std::size_t>(hw, 2, 12) : 1;
+    const std::size_t queue_depth = directory_mode ? worker_count * 4 : 1;
+    ThreadPool workers(worker_count, queue_depth);
     std::deque<std::pair<fs::path, std::future<Result<Batch>>>> pending;
+    std::size_t done = 0;
     auto consume = [&] {
         auto [name, job] = std::move(pending.front());
         pending.pop_front();
@@ -360,7 +372,8 @@ void AssetDatabase::process_files(bool directory_mode, Enumerate enumerate, cons
         else {
             auto used = index_bytes_;
             charge(used, batch->bytes, index_limit_);
-            records_.reserve(records_.size() + batch->records.size());
+            if (const auto needed = records_.size() + batch->records.size(); needed > records_.capacity())
+                records_.reserve(std::max(needed, records_.capacity() + records_.capacity() / 2 + 1024));
             for (auto &[first, route] : batch->routes)
                 routes_.emplace(records_.size() + 1 + first, std::move(route));
             for (auto &record : batch->records) {
@@ -369,15 +382,18 @@ void AssetDatabase::process_files(bool directory_mode, Enumerate enumerate, cons
             }
             index_bytes_ = used;
         }
+        ++done;
         if (consumed)
             ++*consumed;
+        if (progress)
+            progress(done, total_hint, name.filename().string());
     };
     auto queue = [&](fs::path p) {
         checkpoint(cancel);
         pending.emplace_back(p, workers.submit([this, p, inspect = bool(output), cancel] {
             return checked([&] { return process(p, inspect, files_, budget_, pool_, cancel, index_limit_); });
         }));
-        if (pending.size() >= 2)
+        if (pending.size() >= queue_depth)
             consume();
     };
     enumerate(queue);

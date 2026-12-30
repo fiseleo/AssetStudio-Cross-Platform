@@ -54,9 +54,10 @@ class AssetDatabase {
 
   public:
     static std::size_t default_index_limit() noexcept;
+    using LoadProgress = std::function<void(std::size_t completed, std::size_t total, std::string_view current)>;
     explicit AssetDatabase(core::MemoryBudget budget = core::MemoryBudget::global(),
                            std::size_t index_limit = default_index_limit())
-        : budget_(budget), pool_(budget, 2), index_limit_(index_limit) {}
+        : budget_(budget), pool_(budget, 16), index_limit_(index_limit) {}
     void set_index_limit(std::size_t bytes) noexcept { index_limit_ = bytes; } // Zero is unlimited.
     std::size_t index_limit() const noexcept { return index_limit_; }
     std::size_t index_bytes() const noexcept { return index_bytes_; }
@@ -66,8 +67,10 @@ class AssetDatabase {
     // On failure, consumed counts the committed prefix, including warning skips.
     core::VoidResult load_files(std::span<const std::filesystem::path> files,
                                 const core::CancellationToken *cancel = nullptr,
-                                std::size_t *consumed = nullptr);
-    core::VoidResult load(const std::filesystem::path &, const core::CancellationToken *cancel = nullptr);
+                                std::size_t *consumed = nullptr,
+                                LoadProgress progress = {});
+    core::VoidResult load(const std::filesystem::path &, const core::CancellationToken *cancel = nullptr,
+                          LoadProgress progress = {});
     // Only parse headers and metadata. Emit each report before opening more files.
     using Inspector = std::function<void(const nlohmann::json &)>;
     core::VoidResult inspect(const std::filesystem::path &, const Inspector &,
@@ -91,7 +94,9 @@ class AssetDatabase {
   private:
     template <class Enumerate>
     void process_files(bool directory_mode, Enumerate enumerate, const Inspector &output,
-                       const core::CancellationToken *cancel, std::size_t *consumed);
-    core::VoidResult scan(const std::filesystem::path &, Inspector, const core::CancellationToken *);
+                       const core::CancellationToken *cancel, std::size_t *consumed,
+                       std::size_t total_hint = 0, const LoadProgress &progress = {});
+    core::VoidResult scan(const std::filesystem::path &, Inspector, const core::CancellationToken *,
+                          const LoadProgress &progress = {});
 };
 } // namespace assetstudio::unity
