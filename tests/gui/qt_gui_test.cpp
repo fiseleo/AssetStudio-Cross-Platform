@@ -8,6 +8,7 @@
 #include "gui/core/Localization.hpp"
 #include "gui/core/SceneHierarchyBuilder.hpp"
 #include "gui/qt/AssetTableModel.hpp"
+#include "gui/qt/ComboBoxSizing.hpp"
 #include "gui/qt/DumpViewerWidget.hpp"
 #include "gui/qt/ExportDialog.hpp"
 #include "gui/qt/InspectorWidget.hpp"
@@ -25,6 +26,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -763,6 +765,50 @@ TEST(MainWindowTest, InstantiatesAndProcessesEventsOffscreen) {
     pump_events();
     window.close();
     pump_events();
+}
+
+TEST(MainWindowTest, TypeFilterComboExpandsForLongNames) {
+    QTemporaryDir temp;
+    ASSERT_TRUE(temp.isValid());
+    gui::Localization language;
+    load_english(language);
+    const gui::AppSettings settings;
+    const fs::path config = fs::path(temp.path().toStdString()) / "settings.json";
+
+    gui::MainWindow window(settings, language, i18n_directory(), config);
+    window.show();
+    pump_events();
+
+    const QString all_types = QString::fromStdString(language.text("filter.all_types"));
+    QComboBox *type_combo = nullptr;
+    for (auto *combo : window.findChildren<QComboBox *>()) {
+        if (combo->count() > 0 && combo->itemText(0) == all_types) {
+            type_combo = combo;
+            break;
+        }
+    }
+    ASSERT_NE(type_combo, nullptr);
+    EXPECT_EQ(type_combo->sizeAdjustPolicy(), QComboBox::AdjustToContents);
+    EXPECT_GE(type_combo->minimumWidth(), 180);
+    ASSERT_NE(type_combo->view(), nullptr);
+    EXPECT_EQ(type_combo->view()->textElideMode(), Qt::ElideNone);
+    EXPECT_GE(type_combo->view()->minimumWidth(), 180);
+
+    window.close();
+    pump_events();
+
+    QComboBox combo;
+    combo.addItem(all_types);
+    combo.addItem(QStringLiteral("AnimatorOverrideController"));
+    const QString long_name = QStringLiteral("VeryLongCustomUnityComponentClassNameForPopupTest");
+    combo.addItem(long_name);
+    gui::fitComboBoxWidth(&combo, 180, 320);
+
+    EXPECT_GE(combo.minimumWidth(), 180);
+    EXPECT_LE(combo.minimumWidth(), 320);
+    ASSERT_NE(combo.view(), nullptr);
+    EXPECT_EQ(combo.view()->textElideMode(), Qt::ElideNone);
+    EXPECT_GT(combo.view()->minimumWidth(), combo.fontMetrics().horizontalAdvance(long_name));
 }
 
 TEST(PreviewWidgetTest, DisplaysPlaceholderImageAndMeshRenderer) {

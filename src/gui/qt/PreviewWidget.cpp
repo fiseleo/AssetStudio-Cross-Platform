@@ -1,4 +1,5 @@
 #include "PreviewWidget.hpp"
+#include "ComboBoxSizing.hpp"
 #ifdef ASSETSTUDIO_HAS_VULKAN_RENDERER
 #include "renderer/vulkan/VulkanOffscreenRenderer.hpp"
 #endif
@@ -104,6 +105,7 @@ PreviewWidget::PreviewWidget(QWidget *parent) : QGraphicsView(parent) {
     modes_->addItem(tr("Wireframe"), int(RenderMode::Wireframe));
     modes_->addItem(tr("Normals"), int(RenderMode::Normals));
     modes_->addItem(tr("UV"), int(RenderMode::UV));
+    fitComboBoxWidth(modes_, 120, 240);
     auto reset = new QPushButton(tr("Reset Camera"));
     play_ = new QPushButton(tr("Play"));
     play_->setCheckable(true);

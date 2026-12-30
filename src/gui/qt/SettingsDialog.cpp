@@ -1,4 +1,5 @@
 #include "SettingsDialog.hpp"
+#include "ComboBoxSizing.hpp"
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -13,11 +14,13 @@ SettingsDialog::SettingsDialog(const Localization &l, AppSettings s, QWidget *pa
     for (auto key : {"settings.theme.light", "settings.theme.dark", "settings.theme.system"})
         theme->addItem(qtext(l, key));
     theme->setCurrentIndex(int(s.theme));
+    fitComboBoxWidth(theme, 160, 280);
     auto language = new QComboBox;
     language->addItem("English", "en_US");
     language->addItem(QStringLiteral("繁體中文"), "zh_TW");
     language->addItem(QStringLiteral("日本語"), "ja_JP");
     language->setCurrentIndex(std::max(0, language->findData(QString::fromStdString(s.language))));
+    fitComboBoxWidth(language, 160, 280);
     auto memory = new QSpinBox;
     memory->setRange(1, int(std::min<size_t>(INT_MAX, SIZE_MAX >> 20)));
     memory->setValue(int(std::min<size_t>(INT_MAX, s.memory_limit_bytes >> 20)));

@@ -1,4 +1,5 @@
 #include "ExportDialog.hpp"
+#include "ComboBoxSizing.hpp"
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -28,6 +29,7 @@ ExportDialog::ExportDialog(const Localization &l, AppSettings s, size_t selectio
     for (auto key : {"export.preset.fast", "export.preset.balanced", "export.preset.small"})
         preset->addItem(qtext(l, key));
     preset->setCurrentIndex(int(s.preset));
+    fitComboBoxWidth(preset, 160, 280);
     form->addRow(qtext(l, "export.preset"), preset);
     auto spin = [&](const char *key, int min, int max, size_t initial) {
         auto field = new QSpinBox;

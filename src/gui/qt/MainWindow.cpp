@@ -1,5 +1,6 @@
 #include "MainWindow.hpp"
 #include "AssetTableModel.hpp"
+#include "ComboBoxSizing.hpp"
 #include "DumpViewerWidget.hpp"
 #include "ExportDialog.hpp"
 #include "InspectorWidget.hpp"
@@ -283,6 +284,7 @@ MainWindow::MainWindow(AppSettings s, Localization l, std::filesystem::path cata
     regex_ = new QCheckBox;
     type_ = new QComboBox;
     type_->addItem(QString{});
+    fitComboBoxWidth(type_, 180, 320);
     filters->addWidget(search_);
     filters->addWidget(regex_);
     filters->addWidget(type_);
@@ -367,6 +369,7 @@ void MainWindow::translate() {
     pathId_->setPlaceholderText(qtext(l_, "column.path_id"));
     regex_->setText(qtext(l_, "filter.regex"));
     type_->setItemText(0, qtext(l_, "filter.all_types"));
+    fitComboBoxWidth(type_, 180, 320);
     tableModel_->translate();
     tasks_->display(jobs_.history(), l_);
     statusBar()->showMessage(qtext(l_, "status.ready"));
@@ -526,6 +529,7 @@ void MainWindow::open(const QStringList &paths) {
         type_->addItem(qtext(l_, "filter.all_types"));
         for (auto &name : loaded->types)
             type_->addItem(QString::fromStdString(name));
+        fitComboBoxWidth(type_, 180, 320);
         export_->setEnabled(!db_->records().empty());
         filter();
         message(qtext(l_, "status.assets_loaded", {{"count", std::to_string(db_->records().size())}}));
