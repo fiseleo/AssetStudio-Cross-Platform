@@ -1,6 +1,36 @@
+# Build outputs & caches
 build/
 build-*/
-testdata/local/
+out/
+cmake-build-*/
+compile_commands.json
+.ccache/
+.cache/
+
+# Dependencies & vcpkg
+vcpkg_installed/
+
+# Packaging outputs
+dist/
+*.AppImage
+*.deb
+*.dmg
+*.zip
+*.tar.gz
+
+# Test datasets (local game bundles & downloaded external fixtures)
+testdata/
+
+# Logs, temp & OS files
 *.log
 *.tmp
-.cache/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# IDE / Edito
+.vscode/
+.idea/
+.vs/
+*.use
