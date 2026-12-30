@@ -475,28 +475,28 @@ Mesh tree_mesh(Layout &in, const TypeTree &tree) {
         Layout r(field.data, in.file);
         if (field.name == "m_Name" && field.level == 1)
             m.name = r.aligned();
-        else if (field.name == "m_SubMeshes") {
+        else if (field.name == "m_SubMeshes" && field.level == 1) {
             m.sub_mesh_count = r.u32();
             m.sub_meshes = field.data;
-        } else if (field.name == "m_Channels")
+        } else if (field.name == "m_Channels" && field.level == 2)
             m.channels = field.data;
         else if (field.name == "m_Shapes" && field.level == 1)
             m.blend_shapes = field.data;
         else if (field.name == "m_BindPose" && field.level == 1)
             m.bind_poses = field.data;
-        else if (field.name == "m_Skin")
+        else if (field.name == "m_Skin" && field.level == 1)
             m.skin = field.data;
-        else if (field.name == "m_IndexFormat")
+        else if (field.name == "m_IndexFormat" && field.level == 1)
             m.index_format = r.u32();
-        else if (field.name == "m_IndexBuffer")
+        else if (field.name == "m_IndexBuffer" && field.level == 1)
             m.index_buffer = r.bytes(r.u32());
         else if (field.name == "m_VertexCount" && field.level == 2)
             m.vertex_count = r.u32();
         else if (field.name == "m_DataSize" && field.level == 2)
             m.vertex_buffer = r.bytes(r.u32());
-        else if (field.name == "m_CompressedMesh")
+        else if (field.name == "m_CompressedMesh" && field.level == 1)
             m.compressed_mesh = r.compressed_mesh();
-        else if (field.name == "m_StreamData")
+        else if (field.name == "m_StreamData" && field.level == 1)
             m.stream = r.stream();
     }
     return m;

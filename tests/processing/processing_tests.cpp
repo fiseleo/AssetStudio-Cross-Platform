@@ -2606,4 +2606,129 @@ TEST(AudioDecoderTest, ExtractsPcm8Fsb5SampleAsUnsignedWav) {
     EXPECT_EQ(Bytes(p + 44, p + 48), expected);
 }
 
+TEST(MeshDecoderTest, TreeMeshIgnoresNestedMeshLodInfoSubMeshes) {
+    // Build a minimal Unity 6000.3.27f2 Mesh raw object whose TypeTree includes
+    // a trailing m_MeshLodInfo (level 1) with a nested m_SubMeshes (level 2).
+    Bytes obj;
+    append_aligned_string(obj, "LodMesh6000");
+    // m_SubMeshes: 1 SubMesh (48 bytes in 2017.3+)
+    put_le<uint32_t>(obj, 1u);
+    put_le<uint32_t>(obj, 0u);  // firstByte
+    put_le<uint32_t>(obj, 3u);  // indexCount
+    put_le<uint32_t>(obj, 0u);  // topology (Triangles)
+    put_le<uint32_t>(obj, 0u);  // baseVertex
+    put_le<uint32_t>(obj, 0u);  // firstVertex
+    put_le<uint32_t>(obj, 3u);  // vertexCount
+    append_zeros(obj, 24);      // localAABB
+    // m_IndexFormat = 0 (16-bit)
+    put_le<uint32_t>(obj, 0u);
+    // m_IndexBuffer: 3 uint16 indices (0, 1, 2) + 2 bytes align
+    put_le<uint32_t>(obj, 6u);
+    put_le<uint16_t>(obj, 0u);
+    put_le<uint16_t>(obj, 1u);
+    put_le<uint16_t>(obj, 2u);
+    append_zeros(obj, 2);
+    // m_VertexData: m_VertexCount = 3, 1 channel (Position, stream 0, off 0, fmt Float32, dim 3)
+    put_le<uint32_t>(obj, 3u);
+    put_le<uint32_t>(obj, 1u);
+    obj.push_back(0u);
+    obj.push_back(0u);
+    obj.push_back(0u);
+    obj.push_back(3u);
+    // m_DataSize: 3 * 12 = 36 bytes of positions
+    put_le<uint32_t>(obj, 36u);
+    for (float f : {0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f}) {
+        put_le<float>(obj, f);
+    }
+    // m_MeshLodInfo (level 1) -> nested m_SubMeshes (level 2): 1 entry with 1 dummy uint32 (8 bytes total)
+    put_le<uint32_t>(obj, 1u);
+    put_le<uint32_t>(obj, 0u);
+
+    auto file_bytes = build_serialized("6000.3.27f2", 5, {43, obj});
+    auto parsed = unity::SerializedFile::parse(unity::ResourceFile::memory(byte_vec(file_bytes)));
+    ASSERT_TRUE(parsed) << parsed.error().message;
+    // Attach a TypeTree matching Unity 6000.2+ layout (m_SubMeshes at level 1 and nested at level 2).
+    auto node = [](const char* type, const char* name, int32_t size, uint32_t level, uint32_t meta = 0) {
+        unity::TypeTreeNode n;
+        n.type = type;
+        n.name = name;
+        n.byte_size = size;
+        n.level = level;
+        n.meta_flag = meta;
+        return n;
+    };
+    unity::TypeTree tree;
+    tree.nodes = {
+        node("Mesh", "Base", -1, 0),
+        node("string", "m_Name", -1, 1),
+        node("Array", "Array", -1, 2, 0x4000),
+        node("int", "size", 4, 3),
+        node("char", "data", 1, 3),
+        node("vector", "m_SubMeshes", -1, 1),
+        node("Array", "Array", -1, 2),
+        node("int", "size", 4, 3),
+        node("SubMesh", "data", 48, 3),
+        node("unsigned int", "firstByte", 4, 4),
+        node("unsigned int", "indexCount", 4, 4),
+        node("int", "topology", 4, 4),
+        node("unsigned int", "baseVertex", 4, 4),
+        node("unsigned int", "firstVertex", 4, 4),
+        node("unsigned int", "vertexCount", 4, 4),
+        node("AABB", "localAABB", 24, 4),
+        node("Vector3f", "m_Center", 12, 5),
+        node("float", "x", 4, 6), node("float", "y", 4, 6), node("float", "z", 4, 6),
+        node("Vector3f", "m_Extent", 12, 5),
+        node("float", "x", 4, 6), node("float", "y", 4, 6), node("float", "z", 4, 6),
+        node("int", "m_IndexFormat", 4, 1),
+        node("vector", "m_IndexBuffer", -1, 1, 0x4000),
+        node("Array", "Array", -1, 2, 0x4000),
+        node("int", "size", 4, 3),
+        node("UInt8", "data", 1, 3),
+        node("VertexData", "m_VertexData", -1, 1),
+        node("unsigned int", "m_VertexCount", 4, 2),
+        node("vector", "m_Channels", -1, 2),
+        node("Array", "Array", -1, 3),
+        node("int", "size", 4, 4),
+        node("ChannelInfo", "data", 4, 4),
+        node("UInt8", "stream", 1, 5), node("UInt8", "offset", 1, 5),
+        node("UInt8", "format", 1, 5), node("UInt8", "dimension", 1, 5),
+        node("TypelessData", "m_DataSize", -1, 2, 0x4000),
+        node("int", "size", 4, 3),
+        node("UInt8", "data", 1, 3),
+        node("MeshLodInfo", "m_MeshLodInfo", -1, 1),
+        node("vector", "m_SubMeshes", -1, 2),
+        node("Array", "Array", -1, 3),
+        node("int", "size", 4, 4),
+        node("unsigned int", "data", 4, 4),
+    };
+    parsed->types[0].tree = std::move(tree);
+    parsed->enable_type_tree = true;
+
+    auto file = std::make_shared<const unity::SerializedFile>(std::move(*parsed));
+    core::BufferPool pool(core::MemoryBudget(16u << 20));
+    auto reader = unity::ObjectReader::open(file, 0, pool);
+    ASSERT_TRUE(reader) << reader.error().message;
+    auto object = unity::parse_object(std::move(*reader));
+    ASSERT_TRUE(object) << object.error().message;
+    const auto& m = std::get<unity::Mesh>(object->value);
+    EXPECT_EQ(m.name, "LodMesh6000");
+    EXPECT_EQ(m.sub_mesh_count, 1u);
+    EXPECT_EQ(m.sub_meshes.size(), 52u); // 4-byte count + 48-byte SubMesh (NOT 8-byte LOD entry)
+
+    auto decoded = mesh::MeshDecoder::decode(*object);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ(decoded->positions.size(), 3u);
+    ASSERT_EQ(decoded->primitives.size(), 1u);
+    EXPECT_EQ(decoded->primitives[0].indices.size(), 3u);
+
+    auto obj_out = mesh::MeshExporter::obj(*decoded);
+    ASSERT_TRUE(obj_out) << obj_out.error().message;
+    EXPECT_NE(obj_out->find("f "), std::string::npos);
+
+    auto glb_out = mesh::MeshExporter::glb(*decoded);
+    ASSERT_TRUE(glb_out) << glb_out.error().message;
+    ASSERT_GE(glb_out->size(), 12u);
+    EXPECT_EQ(std::memcmp(glb_out->data(), "glTF", 4), 0);
+}
+
 } // namespace
