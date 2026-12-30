@@ -612,11 +612,18 @@ void MainWindow::exportAssets() {
         if (!result)
             throw std::runtime_error(l.text("error.export_failed", {{"error", result.error().message}}));
         *summary = std::move(*result);
-        if (summary->failed)
+        if (summary->failed && summary->exported == 0 && summary->skipped == 0)
             throw std::runtime_error(l.text("error.export_failed", {{"error", summary->errors.front()}}));
+        report(1.0, l.text("status.export_summary", {
+                            {"exported", std::to_string(summary->exported)},
+                            {"skipped", std::to_string(summary->skipped)},
+                            {"failed", std::to_string(summary->failed)}}));
     }, [this, summary](const JobInfo &job) {
         if (job.status == JobStatus::Completed)
-            message(qtext(l_, "status.export_complete") + QString(" (%1)").arg(summary->exported));
+            message(qtext(l_, "status.export_summary", {
+                                {"exported", std::to_string(summary->exported)},
+                                {"skipped", std::to_string(summary->skipped)},
+                                {"failed", std::to_string(summary->failed)}}));
         if (summary->failed) {
             for (auto &error : summary->errors)
                 jobs_.log(error);

@@ -56,6 +56,7 @@
   "status.assets_loaded": "Loaded {count} assets",
   "status.exporting": "Exporting {count} assets...",
   "status.export_complete": "Export complete",
+  "status.export_summary": "Export complete ({exported} exported, {skipped} skipped, {failed} failed)",
   "status.cancelled": "Operation cancelled",
   "error.load_failed": "Failed to load {path}: {error}",
   "error.export_failed": "Export failed: {error}",

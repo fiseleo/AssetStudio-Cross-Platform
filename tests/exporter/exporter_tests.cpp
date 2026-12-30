@@ -439,6 +439,40 @@ TEST(PathSanitizerTest, SanitizeRejectsEscapesAndNormalizesSafePaths) {
 // DirectoryCache
 // ===========================================================================
 
+TEST(PathSanitizerTest, PreservesMultibyteUtf8AndTruncatesOnCodepointBoundary) {
+    const std::string korean = "배경_테스트_강적";
+    const std::string japanese = "テスト_背景";
+    const std::string chinese = "繁體中文";
+
+    for (const auto &sample : {korean, japanese, chinese}) {
+        EXPECT_EQ(exp::PathSanitizer::component(sample), sample);
+        const auto p = exp::PathSanitizer::utf8_path(sample);
+        EXPECT_EQ(exp::PathSanitizer::path_to_utf8(p), sample);
+        auto sanitized = exp::PathSanitizer::sanitize("dir/" + sample + ".json");
+        ASSERT_TRUE(sanitized) << sanitized.error().message;
+        EXPECT_EQ(exp::PathSanitizer::path_to_utf8(*sanitized), "dir/" + sample + ".json");
+    }
+
+    exp::ConflictTracker tracker;
+    const auto base = exp::PathSanitizer::utf8_path("GameObject/" + korean + ".json");
+    const auto first = tracker.unique(base);
+    const auto second = tracker.unique(base);
+    EXPECT_EQ(exp::PathSanitizer::path_to_utf8(first), "GameObject/" + korean + ".json");
+    EXPECT_EQ(exp::PathSanitizer::path_to_utf8(second), "GameObject/" + korean + "_1.json");
+
+    std::string long_korean = "A";
+    for (int i = 0; i < 70; ++i)
+        long_korean += "가";
+    const std::string truncated = exp::PathSanitizer::component(long_korean);
+    EXPECT_EQ(truncated.size(), 178u);
+    EXPECT_EQ(truncated.front(), 'A');
+    EXPECT_EQ(exp::PathSanitizer::path_to_utf8(exp::PathSanitizer::utf8_path(truncated)), truncated);
+
+    const std::string invalid_utf8("\xff\xfe" "abc", 5);
+    EXPECT_EQ(exp::PathSanitizer::component(invalid_utf8), "__abc");
+    EXPECT_EQ(exp::PathSanitizer::path_to_utf8(exp::PathSanitizer::utf8_path(invalid_utf8)), "__abc");
+}
+
 TEST(DirectoryCacheTest, CreatesNestedDirectoriesAndCachesSuccess) {
     TempDir temp;
     ASSERT_FALSE(temp.path.empty());

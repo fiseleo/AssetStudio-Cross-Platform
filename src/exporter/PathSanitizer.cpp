@@ -1,5 +1,7 @@
 #include "PathSanitizer.hpp"
 #include "unity/Parse.hpp"
+#include <cstdint>
+#include <string>
 namespace assetstudio::exporter {
 using namespace unity::detail;
 namespace fs = std::filesystem;
@@ -9,6 +11,47 @@ std::string fold(std::string key) {
         if (c >= 'A' && c <= 'Z')
             c = char(c + 32);
     return key;
+}
+size_t utf8_seq_len(std::string_view s, size_t pos) {
+    if (pos >= s.size())
+        return 0;
+    const auto b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80)
+        return 1;
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if (pos + 1 >= s.size())
+            return 0;
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        return (b1 & 0xC0) == 0x80 ? 2 : 0;
+    }
+    if (b0 >= 0xE0 && b0 <= 0xEF) {
+        if (pos + 2 >= s.size())
+            return 0;
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        const auto b2 = static_cast<unsigned char>(s[pos + 2]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80)
+            return 0;
+        if (b0 == 0xE0 && b1 < 0xA0)
+            return 0;
+        if (b0 == 0xED && b1 >= 0xA0)
+            return 0;
+        return 3;
+    }
+    if (b0 >= 0xF0 && b0 <= 0xF4) {
+        if (pos + 3 >= s.size())
+            return 0;
+        const auto b1 = static_cast<unsigned char>(s[pos + 1]);
+        const auto b2 = static_cast<unsigned char>(s[pos + 2]);
+        const auto b3 = static_cast<unsigned char>(s[pos + 3]);
+        if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+            return 0;
+        if (b0 == 0xF0 && b1 < 0x90)
+            return 0;
+        if (b0 == 0xF4 && b1 >= 0x90)
+            return 0;
+        return 4;
+    }
+    return 0;
 }
 #ifdef __APPLE__
 fs::path normalize_system_root(const fs::path &p) {
@@ -30,13 +73,28 @@ fs::path normalize_system_root(const fs::path &p) {
 } // namespace
 std::string PathSanitizer::component(std::string_view s) {
     std::string name;
-    for (char c : s) {
-        if (name.size() >= 180)
-            break;
-        if (static_cast<unsigned char>(c) < 32 || c == 127 ||
-            std::string_view("<>:\"/\\|?*").contains(c) || (c == '.' && name.ends_with('.')))
-            c = '_';
-        name += c;
+    for (size_t i = 0; i < s.size();) {
+        const size_t len = utf8_seq_len(s, i);
+        if (len == 0) {
+            if (name.size() + 1 > 180)
+                break;
+            name += '_';
+            ++i;
+        } else if (len == 1) {
+            if (name.size() + 1 > 180)
+                break;
+            char c = s[i];
+            if (static_cast<unsigned char>(c) < 32 || c == 127 ||
+                std::string_view("<>:\"/\\|?*").contains(c) || (c == '.' && name.ends_with('.')))
+                c = '_';
+            name += c;
+            ++i;
+        } else {
+            if (name.size() + len > 180)
+                break;
+            name.append(s.substr(i, len));
+            i += len;
+        }
     }
     while (!name.empty() && (name.back() == '.' || name.back() == ' '))
         name.pop_back();
@@ -52,6 +110,30 @@ std::string PathSanitizer::component(std::string_view s) {
         name.insert(0, "_");
     return name;
 }
+fs::path PathSanitizer::utf8_path(std::string_view s) {
+    std::u8string u8;
+    u8.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const size_t len = utf8_seq_len(s, i);
+        if (len == 0) {
+            u8.push_back(u8'_');
+            ++i;
+        } else {
+            for (size_t j = 0; j < len; ++j)
+                u8.push_back(static_cast<char8_t>(static_cast<unsigned char>(s[i + j])));
+            i += len;
+        }
+    }
+    return fs::path(u8);
+}
+std::string PathSanitizer::path_to_utf8(const fs::path &p) {
+    const std::u8string u8 = p.generic_u8string();
+    std::string out;
+    out.reserve(u8.size());
+    for (char8_t ch : u8)
+        out.push_back(static_cast<char>(static_cast<unsigned char>(ch)));
+    return out;
+}
 Result<fs::path> PathSanitizer::sanitize(std::string_view s) {
     return checked([&] {
         require(!s.empty() && s.size() <= 4096 && !s.contains('\0') && !s.contains(':') &&
@@ -63,7 +145,7 @@ Result<fs::path> PathSanitizer::sanitize(std::string_view s) {
             auto part = s.substr(0, end);
             require(part != "..", "Parent path is forbidden");
             if (!part.empty() && part != ".")
-                p /= component(part);
+                p /= utf8_path(component(part));
             if (end == s.npos)
                 break;
             s.remove_prefix(end + 1);
@@ -97,14 +179,15 @@ VoidResult DirectoryCache::ensure(const fs::path &p) {
 }
 fs::path ConflictTracker::unique(const fs::path &p) {
     std::lock_guard lock(mutex_);
-    auto key = fold(p.generic_string());
+    auto key = fold(PathSanitizer::path_to_utf8(p));
     if (names_.try_emplace(key, 1).second)
         return p;
+    const std::string stem = PathSanitizer::path_to_utf8(p.stem());
+    const std::string ext = PathSanitizer::path_to_utf8(p.extension());
     for (;;) {
         auto n = names_.at(key)++;
-        auto next =
-            p.parent_path() / (p.stem().string() + "_" + std::to_string(n) + p.extension().string());
-        if (names_.try_emplace(fold(next.generic_string()), 1).second)
+        auto next = p.parent_path() / PathSanitizer::utf8_path(stem + "_" + std::to_string(n) + ext);
+        if (names_.try_emplace(fold(PathSanitizer::path_to_utf8(next)), 1).second)
             return next;
     }
 }

@@ -173,6 +173,9 @@ target_link_libraries(assetstudio_exporter PUBLIC assetstudio::texture assetstud
 
 add_executable(assetstudio src/cli/main.cpp)
 target_link_libraries(assetstudio PRIVATE assetstudio::exporter)
+if(MSVC)
+    target_sources(assetstudio PRIVATE resources/win32/utf8.manifest)
+endif()
 target_compile_definitions(assetstudio PRIVATE ASSETSTUDIO_VERSION="${PROJECT_VERSION}")
 install(TARGETS assetstudio RUNTIME DESTINATION bin)
 
@@ -198,6 +201,9 @@ if(NOT ASSETSTUDIO_ENABLE_GUI STREQUAL "OFF")
             src/gui/qt/ExportDialog.cpp src/gui/qt/TaskManagerWidget.cpp
             src/gui/qt/LogViewerWidget.cpp src/gui/qt/SettingsDialog.cpp)
         set_target_properties(assetstudio-gui PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
+        if(MSVC)
+            target_sources(assetstudio-gui PRIVATE resources/win32/utf8.manifest)
+        endif()
         target_compile_definitions(assetstudio-gui PRIVATE ASSETSTUDIO_HAS_GUI=1
             ASSETSTUDIO_CATALOG_DIR="${PROJECT_SOURCE_DIR}/resources/i18n")
         target_link_libraries(assetstudio-gui PRIVATE assetstudio::gui_core assetstudio::renderer_core

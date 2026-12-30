@@ -192,11 +192,14 @@ void sprite(AssetDatabase &db, Job &j) {
         std::string external;
         if (file_id) {
             require(file_id > 0 && size_t(file_id) <= file.externals.size(), "Invalid external file");
-            external = fs::path(file.externals[size_t(file_id - 1)].path).filename().string();
+            external = PathSanitizer::path_to_utf8(
+                PathSanitizer::utf8_path(file.externals[size_t(file_id - 1)].path).filename());
         }
         for (auto &a : db.records())
-            if (a.path_id == path && (file_id ? (a.internal_file == external ||
-                                                 fs::path(a.source_file).filename() == external)
+            if (a.path_id == path &&
+                (file_id ? (a.internal_file == external ||
+                            PathSanitizer::path_to_utf8(
+                                PathSanitizer::utf8_path(a.source_file).filename()) == external)
                                               : (a.internal_file == j.asset->internal_file &&
                                                  a.source_file == j.asset->source_file)))
                 return a.asset_id;
@@ -539,14 +542,14 @@ Result<ExportReport> run_with_state(AssetDatabase &db, const ExportOptions &o,
                 control.progress({scheduled++, tasks.size(), a->name});
             auto result = checked([&] {
                 auto fmt = format(*a, o);
-                auto dir = o.output_dir / PathSanitizer::component(a->class_name);
+                auto dir = o.output_dir / PathSanitizer::utf8_path(PathSanitizer::component(a->class_name));
                 take(dirs.ensure(dir));
                 auto name =
                     PathSanitizer::component(a->name.empty() ? std::to_string(a->path_id) : a->name);
                 const bool slices = slice_texture(a->class_id) &&
                                     (fmt == "png" || fmt == "bmp" || fmt == "tga");
-                auto path = slices ? conflicts.unique(dir / name)
-                                   : conflicts.unique(dir / (name + "." + fmt));
+                auto path = slices ? conflicts.unique(dir / PathSanitizer::utf8_path(name))
+                                   : conflicts.unique(dir / PathSanitizer::utf8_path(name + "." + fmt));
                 if (o.skip_existing) {
                     if (slices) {
                         std::error_code ec;

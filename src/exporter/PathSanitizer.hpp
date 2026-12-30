@@ -8,6 +8,8 @@ namespace assetstudio::exporter {
 class PathSanitizer {
   public:
     static std::string component(std::string_view);
+    static std::filesystem::path utf8_path(std::string_view);
+    static std::string path_to_utf8(const std::filesystem::path &);
     static core::Result<std::filesystem::path> sanitize(std::string_view);
 };
 class DirectoryCache {

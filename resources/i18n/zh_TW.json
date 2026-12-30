@@ -56,6 +56,7 @@
   "status.assets_loaded": "已載入 {count} 個資源",
   "status.exporting": "正在匯出 {count} 個資源...",
   "status.export_complete": "匯出完成",
+  "status.export_summary": "匯出完成（成功 {exported} 筆，跳過 {skipped} 筆，失敗 {failed} 筆）",
   "status.cancelled": "操作已取消",
   "error.load_failed": "無法載入 {path}：{error}",
   "error.export_failed": "匯出失敗：{error}",

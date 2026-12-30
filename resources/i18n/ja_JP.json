@@ -56,6 +56,7 @@
   "status.assets_loaded": "{count} 個のアセットを読み込みました",
   "status.exporting": "{count} 個のアセットをエクスポート中...",
   "status.export_complete": "エクスポート完了",
+  "status.export_summary": "エクスポート完了（成功 {exported} 件、スキップ {skipped} 件、失敗 {failed} 件）",
   "status.cancelled": "操作をキャンセルしました",
   "error.load_failed": "{path} の読み込みに失敗しました: {error}",
   "error.export_failed": "エクスポートに失敗しました: {error}",
