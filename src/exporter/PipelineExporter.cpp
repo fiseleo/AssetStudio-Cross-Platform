@@ -274,23 +274,45 @@ void sprite(AssetDatabase &db, Job &j) {
 }
 size_t estimate(Job &j, const ExportOptions &o) {
     if (j.fmt == "fbx" && j.fbx_scene) {
-        uint64_t n = 1u << 20;
+        uint64_t n = 2u << 20;
         for (const auto &b : j.fbx_scene->meshes) {
             const auto &m = b.mesh;
             uint64_t tris = 0;
             for (const auto &p : m.primitives)
                 tris += p.indices.size();
+            uint64_t morph_bytes = 0;
+            for (const auto &mt : m.morph_targets)
+                morph_bytes += uint64_t(mt.positions.size()) * 64 + 4096;
             n += uint64_t(m.positions.size()) * 768 + tris * 32 +
-                 uint64_t(m.bind_poses.size()) * 2048;
+                 uint64_t(m.bind_poses.size()) * 2048 + morph_bytes + (1u << 16);
         }
-        n += uint64_t(j.fbx_scene->nodes.size()) * 1024;
+        n += uint64_t(j.fbx_scene->nodes.size()) * 2048;
         for (const auto &anim : j.fbx_scene->animations) {
+            uint64_t channels = 0;
             uint64_t keys = 0;
-            for (const auto &tr : anim.tracks)
-                keys += tr.translations.size() + tr.rotations_deg.size() + tr.scales.size();
-            for (const auto &bs : anim.blend_shapes)
-                keys += bs.weights.size();
-            n += keys * 128 + (1u << 16);
+            for (const auto &tr : anim.tracks) {
+                if (!tr.translations.empty()) {
+                    ++channels;
+                    keys += tr.translations.size();
+                }
+                if (!tr.rotations_deg.empty()) {
+                    ++channels;
+                    keys += tr.rotations_deg.size();
+                }
+                if (!tr.scales.empty()) {
+                    ++channels;
+                    keys += tr.scales.size();
+                }
+            }
+            uint64_t bs_channels = 0;
+            uint64_t bs_keys = 0;
+            for (const auto &bs : anim.blend_shapes) {
+                if (!bs.weights.empty()) {
+                    ++bs_channels;
+                    bs_keys += bs.weights.size();
+                }
+            }
+            n += channels * 2048 + keys * 96 + bs_channels * 1024 + bs_keys * 32 + (1u << 14);
         }
         require(j.read <= o.memory_limit_bytes && n <= o.memory_limit_bytes - j.read,
                 "Asset exceeds memory limit", ErrorCode::LimitExceeded);

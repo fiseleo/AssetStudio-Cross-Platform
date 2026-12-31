@@ -670,6 +670,53 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
             node_ids[i] = next_id++;
 
         std::unordered_set<int> mesh_node_set(mesh_node_indices.begin(), mesh_node_indices.end());
+        std::vector<uint8_t> direct_bone(nodes.size(), 0);
+        for (size_t i = 0; i < nodes.size(); ++i)
+            direct_bone[i] = nodes[i].is_bone ? 1 : 0;
+        // Match AsFbxSetJointsNode_BoneInPath: promote immediate parent of each skin bone
+        // to LimbNode, but never promote a top-level root (parent < 0) or a mesh node.
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (!direct_bone[i])
+                continue;
+            const int p = nodes[i].parent;
+            if (p >= 0 && static_cast<size_t>(p) < nodes.size() && static_cast<size_t>(p) != i &&
+                !mesh_node_set.contains(p) && nodes[static_cast<size_t>(p)].parent >= 0) {
+                nodes[static_cast<size_t>(p)].is_bone = true;
+            }
+        }
+        // Close any multi-hop unskinned gap between two bones so a skeleton never splits.
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (!nodes[i].is_bone)
+                continue;
+            int anc = nodes[i].parent;
+            size_t hops = 0;
+            bool found_bone_anc = false;
+            while (anc >= 0 && static_cast<size_t>(anc) < nodes.size() && hops < nodes.size()) {
+                if (nodes[static_cast<size_t>(anc)].is_bone) {
+                    found_bone_anc = true;
+                    break;
+                }
+                const int next = nodes[static_cast<size_t>(anc)].parent;
+                if (next == anc)
+                    break;
+                anc = next;
+                ++hops;
+            }
+            if (found_bone_anc) {
+                int cur = nodes[i].parent;
+                size_t fill_hops = 0;
+                while (cur != anc && cur >= 0 && static_cast<size_t>(cur) < nodes.size() &&
+                       fill_hops < nodes.size()) {
+                    if (!mesh_node_set.contains(cur))
+                        nodes[static_cast<size_t>(cur)].is_bone = true;
+                    const int next = nodes[static_cast<size_t>(cur)].parent;
+                    if (next == cur)
+                        break;
+                    cur = next;
+                    ++fill_hops;
+                }
+            }
+        }
         std::vector<BoneAttrDef> bone_attrs;
         std::vector<Connection> connections;
         for (size_t i = 0; i < nodes.size(); ++i) {
@@ -773,7 +820,8 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                 for (size_t bi = 0; bi < bone_count; ++bi) {
                     if (per_bone[bi].empty())
                         continue;
-                    auto inv_bind = invert_matrix(float_to_double_matrix(m.bind_poses[bi]));
+                    const auto bind_pose = float_to_double_matrix(m.bind_poses[bi]);
+                    auto inv_bind = invert_matrix(bind_pose);
                     if (!inv_bind)
                         continue;
                     const auto link_matrix = multiply_matrix(pm.mesh_world, *inv_bind);
@@ -803,7 +851,8 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
                     cluster.id = next_id++;
                     cluster.bone_node_id = node_ids[size_t(bnode_idx)];
                     cluster.name = sanitize_fbx_name(nodes[size_t(bnode_idx)].name, "Bone");
-                    cluster.transform = pm.mesh_world;
+                    // FBX binary Cluster.Transform = inv(TransformLink) * mesh_world == bind_pose
+                    cluster.transform = bind_pose;
                     cluster.transform_link = link_matrix;
 
                     std::vector<uint32_t> sorted_verts;
@@ -1008,9 +1057,12 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
             }
         }
 
-        for (size_t i = 0; i < nodes.size(); ++i)
-            if (nodes[i].is_bone)
+        const bool any_bone =
+            std::any_of(nodes.begin(), nodes.end(), [](const FbxNode &n) { return n.is_bone; });
+        if (!pose_node_ids.empty() || any_bone) {
+            for (size_t i = 0; i < nodes.size(); ++i)
                 add_pose_node(node_ids[i]);
+        }
 
         const bool has_pose = !pose_node_ids.empty();
         const int64_t pose_id = has_pose ? next_id++ : 0;
@@ -1389,6 +1441,10 @@ core::Result<std::vector<uint8_t>> FbxExporter::export_scene(const FbxScene &inp
         }
 
         w.finish();
+        if (w.out.capacity() > w.out.size()) {
+            std::vector<uint8_t> exact(w.out.begin(), w.out.end());
+            w.out.swap(exact);
+        }
         return std::move(w.out);
     });
 }

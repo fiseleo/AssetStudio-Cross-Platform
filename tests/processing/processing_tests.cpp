@@ -1878,6 +1878,251 @@ TEST(FbxExporterTest, ExportsBinaryFbxWithAnimationStackAndCurves) {
     EXPECT_EQ(op_conns, 14);     // 4 target OP + 10 curve OP
 }
 
+TEST(FbxExporterTest, PromotesBoneParentToLimbNodeAndIncludesAllNodesInBindPose) {
+    mesh::FbxScene scene;
+    scene.name = "AruHierarchy";
+
+    mesh::FbxNode root;
+    root.name = "Root";
+    root.parent = -1;
+    scene.nodes.push_back(root);
+
+    mesh::FbxNode bone_root;
+    bone_root.name = "bone_root";
+    bone_root.parent = 0;
+    bone_root.rotation_deg = {-90.0, 0.0, 0.0};
+    scene.nodes.push_back(bone_root);
+
+    mesh::FbxNode bip;
+    bip.name = "Bip001";
+    bip.parent = 1;
+    bip.translation = {0.0, -0.038, 0.36};
+    scene.nodes.push_back(bip);
+
+    mesh::FbxNode pelvis;
+    pelvis.name = "Bip001_Pelvis";
+    pelvis.parent = 2;
+    pelvis.is_bone = true;
+    scene.nodes.push_back(pelvis);
+
+    mesh::FbxNode body_mesh;
+    body_mesh.name = "BodyMesh";
+    body_mesh.parent = 0;
+    body_mesh.translation = {0.5, 0.25, 0.0};
+    scene.nodes.push_back(body_mesh);
+
+    mesh::FbxMeshBinding binding;
+    binding.node_index = 4;
+    binding.bone_nodes = {3};
+    binding.mesh = make_export_mesh();
+    binding.mesh.bind_poses = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.5f, -0.25f, 0, 1}};
+    binding.mesh.joints = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    binding.mesh.weights = {{1, 0, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
+    scene.meshes.push_back(std::move(binding));
+
+    auto fbx = mesh::FbxExporter::export_scene(scene);
+    ASSERT_TRUE(fbx) << fbx.error().message;
+    EXPECT_EQ(fbx->capacity(), fbx->size());
+
+    std::unordered_map<std::string, std::string> model_subtypes;
+    int32_t nb_pose_nodes = -1;
+    std::array<double, 16> cluster_transform{};
+    std::array<double, 16> cluster_transform_link{};
+    bool saw_cluster_transform = false;
+    bool saw_cluster_transform_link = false;
+    auto read_double_array_prop = [&](size_t p, size_t prop_end, std::array<double, 16>& out) -> bool {
+        if (p + 13 > prop_end || static_cast<char>((*fbx)[p]) != 'd')
+            return false;
+        const uint32_t arr_len = io::read_le<uint32_t>(fbx->data() + p + 1);
+        const uint32_t enc = io::read_le<uint32_t>(fbx->data() + p + 5);
+        const uint32_t byte_len = io::read_le<uint32_t>(fbx->data() + p + 9);
+        if (arr_len != 16 || enc != 0 || byte_len != 128 || p + 13 + byte_len > prop_end)
+            return false;
+        for (size_t i = 0; i < 16; ++i)
+            std::memcpy(&out[i], fbx->data() + p + 13 + i * 8, 8);
+        return true;
+    };
+    auto read_str_prop = [&](size_t& p, size_t prop_end) -> std::string {
+        if (p + 5 > prop_end || static_cast<char>((*fbx)[p]) != 'S')
+            return {};
+        ++p;
+        const uint32_t len = io::read_le<uint32_t>(fbx->data() + p);
+        p += 4;
+        if (p + len > prop_end)
+            return {};
+        std::string out(reinterpret_cast<const char*>(fbx->data() + p), len);
+        p += len;
+        return out;
+    };
+    auto parse_nodes = [&](auto&& self, size_t offset, size_t limit, int depth) -> size_t {
+        while (offset + 13 <= limit) {
+            const uint32_t end_off = io::read_le<uint32_t>(fbx->data() + offset);
+            const uint32_t num_props = io::read_le<uint32_t>(fbx->data() + offset + 4);
+            const uint32_t prop_len = io::read_le<uint32_t>(fbx->data() + offset + 8);
+            const uint8_t name_len = (*fbx)[offset + 12];
+            if (end_off == 0 && num_props == 0 && prop_len == 0 && name_len == 0)
+                return offset + 13;
+            const size_t header_end = offset + 13 + name_len;
+            const size_t prop_end = header_end + prop_len;
+            if (prop_end > end_off || end_off > limit) {
+                ADD_FAILURE() << "Invalid FBX node bounds";
+                return limit;
+            }
+            const std::string name(reinterpret_cast<const char*>(fbx->data() + offset + 13), name_len);
+            if (depth == 1 && name == "Model" && num_props == 3) {
+                size_t p = header_end;
+                if (p + 9 <= prop_end && static_cast<char>((*fbx)[p]) == 'L') {
+                    p += 9;
+                    std::string obj_name = read_str_prop(p, prop_end);
+                    const auto nul = obj_name.find('\0');
+                    if (nul != std::string::npos)
+                        obj_name.resize(nul);
+                    model_subtypes[obj_name] = read_str_prop(p, prop_end);
+                }
+            } else if (depth == 2 && name == "NbPoseNodes" && num_props == 1) {
+                if (header_end + 5 <= prop_end && static_cast<char>((*fbx)[header_end]) == 'I')
+                    nb_pose_nodes = static_cast<int32_t>(io::read_le<uint32_t>(fbx->data() + header_end + 1));
+            } else if (depth == 2 && name == "Transform" && num_props == 1) {
+                saw_cluster_transform = read_double_array_prop(header_end, prop_end, cluster_transform);
+            } else if (depth == 2 && name == "TransformLink" && num_props == 1) {
+                saw_cluster_transform_link = read_double_array_prop(header_end, prop_end, cluster_transform_link);
+            }
+            if (prop_end < end_off) {
+                const size_t child_end = self(self, prop_end, end_off, depth + 1);
+                EXPECT_EQ(child_end, end_off);
+            }
+            offset = end_off;
+        }
+        return offset;
+    };
+    parse_nodes(parse_nodes, 27, fbx->size(), 0);
+    EXPECT_EQ(model_subtypes["Root"], "Null");
+    EXPECT_EQ(model_subtypes["bone_root"], "Null");
+    EXPECT_EQ(model_subtypes["Bip001"], "LimbNode");
+    EXPECT_EQ(model_subtypes["Bip001_Pelvis"], "LimbNode");
+    EXPECT_EQ(model_subtypes["BodyMesh"], "Mesh");
+    EXPECT_EQ(nb_pose_nodes, 5);
+    ASSERT_TRUE(saw_cluster_transform);
+    ASSERT_TRUE(saw_cluster_transform_link);
+    EXPECT_NEAR(cluster_transform[12], -0.5, 1e-6);
+    EXPECT_NEAR(cluster_transform[13], -0.25, 1e-6);
+    const auto mesh_world = mesh::FbxExporter::multiply_matrix(cluster_transform_link, cluster_transform);
+    EXPECT_NEAR(mesh_world[12], 0.5, 1e-6);
+    EXPECT_NEAR(mesh_world[13], 0.25, 1e-6);
+}
+
+TEST(FbxExporterTest, PromotesIntermediateNodeBetweenBonesToLimbNode) {
+    mesh::FbxScene scene;
+    scene.name = "GapHierarchy";
+
+    mesh::FbxNode root;
+    root.name = "Root";
+    root.parent = -1;
+    scene.nodes.push_back(root);
+
+    mesh::FbxNode bone_root;
+    bone_root.name = "bone_root";
+    bone_root.parent = 0;
+    scene.nodes.push_back(bone_root);
+
+    mesh::FbxNode arm_root;
+    arm_root.name = "ArmRoot";
+    arm_root.parent = 1;
+    scene.nodes.push_back(arm_root);
+
+    mesh::FbxNode bone_a;
+    bone_a.name = "BoneA";
+    bone_a.parent = 2;
+    bone_a.is_bone = true;
+    scene.nodes.push_back(bone_a);
+
+    mesh::FbxNode helper;
+    helper.name = "Helper";
+    helper.parent = 3;
+    scene.nodes.push_back(helper);
+
+    mesh::FbxNode bone_b;
+    bone_b.name = "BoneB";
+    bone_b.parent = 4;
+    bone_b.is_bone = true;
+    scene.nodes.push_back(bone_b);
+
+    mesh::FbxNode body_mesh;
+    body_mesh.name = "BodyMesh";
+    body_mesh.parent = 0;
+    scene.nodes.push_back(body_mesh);
+
+    mesh::FbxMeshBinding binding;
+    binding.node_index = 6;
+    binding.bone_nodes = {3, 5};
+    binding.mesh = make_export_mesh();
+    binding.mesh.bind_poses = {
+        {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+        {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1},
+    };
+    binding.mesh.joints = {{0, 0, 0, 0}, {0, 1, 0, 0}, {1, 0, 0, 0}};
+    binding.mesh.weights = {{1, 0, 0, 0}, {0.5f, 0.5f, 0, 0}, {1, 0, 0, 0}};
+    scene.meshes.push_back(std::move(binding));
+
+    auto fbx = mesh::FbxExporter::export_scene(scene);
+    ASSERT_TRUE(fbx) << fbx.error().message;
+
+    std::unordered_map<std::string, std::string> model_subtypes;
+    auto read_str_prop = [&](size_t& p, size_t prop_end) -> std::string {
+        if (p + 5 > prop_end || static_cast<char>((*fbx)[p]) != 'S')
+            return {};
+        ++p;
+        const uint32_t len = io::read_le<uint32_t>(fbx->data() + p);
+        p += 4;
+        if (p + len > prop_end)
+            return {};
+        std::string out(reinterpret_cast<const char*>(fbx->data() + p), len);
+        p += len;
+        return out;
+    };
+    auto parse_nodes = [&](auto&& self, size_t offset, size_t limit, int depth) -> size_t {
+        while (offset + 13 <= limit) {
+            const uint32_t end_off = io::read_le<uint32_t>(fbx->data() + offset);
+            const uint32_t num_props = io::read_le<uint32_t>(fbx->data() + offset + 4);
+            const uint32_t prop_len = io::read_le<uint32_t>(fbx->data() + offset + 8);
+            const uint8_t name_len = (*fbx)[offset + 12];
+            if (end_off == 0 && num_props == 0 && prop_len == 0 && name_len == 0)
+                return offset + 13;
+            const size_t header_end = offset + 13 + name_len;
+            const size_t prop_end = header_end + prop_len;
+            if (prop_end > end_off || end_off > limit) {
+                ADD_FAILURE() << "Invalid FBX node bounds";
+                return limit;
+            }
+            const std::string name(reinterpret_cast<const char*>(fbx->data() + offset + 13), name_len);
+            if (depth == 1 && name == "Model" && num_props == 3) {
+                size_t p = header_end;
+                if (p + 9 <= prop_end && static_cast<char>((*fbx)[p]) == 'L') {
+                    p += 9;
+                    std::string obj_name = read_str_prop(p, prop_end);
+                    const auto nul = obj_name.find('\0');
+                    if (nul != std::string::npos)
+                        obj_name.resize(nul);
+                    model_subtypes[obj_name] = read_str_prop(p, prop_end);
+                }
+            }
+            if (prop_end < end_off) {
+                const size_t child_end = self(self, prop_end, end_off, depth + 1);
+                EXPECT_EQ(child_end, end_off);
+            }
+            offset = end_off;
+        }
+        return offset;
+    };
+    parse_nodes(parse_nodes, 27, fbx->size(), 0);
+    EXPECT_EQ(model_subtypes["Root"], "Null");
+    EXPECT_EQ(model_subtypes["bone_root"], "Null");
+    EXPECT_EQ(model_subtypes["ArmRoot"], "LimbNode");
+    EXPECT_EQ(model_subtypes["BoneA"], "LimbNode");
+    EXPECT_EQ(model_subtypes["Helper"], "LimbNode");
+    EXPECT_EQ(model_subtypes["BoneB"], "LimbNode");
+}
+
 // ===========================================================================
 // AudioDecoder
 // ===========================================================================
